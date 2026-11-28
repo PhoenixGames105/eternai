@@ -37,3 +37,6 @@ apps/android/*.keystore
 
 # Release staging (build output)
 release-staging/
+
+# Editor
+.vscode/
