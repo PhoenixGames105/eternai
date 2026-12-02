@@ -844,6 +844,50 @@ private fun ModelSheet(vm: ChatViewModel) {
                 ) { Text("View server log") }
             }
             Spacer(Modifier.height(16.dp))
+            Text("Desktop model", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Reasoning for the high-power model, sent with each prompt while the " +
+                    "desktop is reachable. Engine default sends nothing and leaves your " +
+                    "llama.cpp launch flags in charge. Models whose template has no " +
+                    "thinking switch ignore both controls.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text("Thinking", style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.height(4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                REMOTE_THINKING_OPTIONS.forEach { (value, label) ->
+                    FilterChip(
+                        selected = ui.remoteThinking == value,
+                        onClick = { vm.setRemoteThinking(value) },
+                        label = { Text(label) },
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Reasoning effort",
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (ui.remoteThinking == "off") {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+            )
+            Spacer(Modifier.height(4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                REMOTE_EFFORT_OPTIONS.forEach { (value, label) ->
+                    FilterChip(
+                        selected = ui.remoteReasoningEffort == value,
+                        enabled = ui.remoteThinking != "off",
+                        onClick = { vm.setRemoteReasoningEffort(value) },
+                        label = { Text(label) },
+                    )
+                }
+            }
+            Spacer(Modifier.height(16.dp))
             Text("Shared personality", style = MaterialTheme.typography.titleMedium)
             Text(
                 "A style preference used by both models. It affects tone only and does not " +
@@ -910,6 +954,16 @@ private fun ModelSheet(vm: ChatViewModel) {
         )
     }
 }
+
+// Reasoning choices for the desktop model, mirroring the desktop shell's two
+// selects. The empty value is "engine default" and must send nothing.
+private val REMOTE_THINKING_OPTIONS = listOf("" to "Engine default", "on" to "On", "off" to "Off")
+private val REMOTE_EFFORT_OPTIONS = listOf(
+    "" to "Template default",
+    "xhigh" to "Extra high",
+    "medium" to "Medium",
+    "low" to "Low",
+)
 
 /** Everything in a tool group, as the clipboard sees it. */
 private fun toolGroupText(steps: List<ChatViewModel.ToolStep>): String =

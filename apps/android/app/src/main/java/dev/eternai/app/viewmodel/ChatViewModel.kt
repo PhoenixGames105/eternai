@@ -7,6 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.eternai.app.EternApplication
 import dev.eternai.app.data.EdgeBackend
+import dev.eternai.app.data.RemoteThinking
 import dev.eternai.app.engine.Engine
 import dev.eternai.app.engine.Finish
 import dev.eternai.app.engine.GatewayEngine
@@ -97,6 +98,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             personalitySyncStatus = null,
             edgeMaxTokens = prefs.edgeMaxTokens,
             edgeThinking = prefs.edgeThinking,
+            remoteThinking = prefs.remoteThinking,
+            remoteReasoningEffort = prefs.remoteReasoningEffort,
             engineIsServer = prefs.edgeUseServer,
             edgeBackend = prefs.edgeBackend,
             voiceAvailable = voiceInput.available,
@@ -192,6 +195,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val modelsVersion: Int = 0,
         /** Whether the edge model may write inside its reasoning block. */
         val edgeThinking: Boolean = false,
+        /** Desktop-model reasoning switch: "" (engine default), "on" or "off". */
+        val remoteThinking: String = "",
+        /** Desktop-model `reasoning_effort` label; "" uses the template default. */
+        val remoteReasoningEffort: String = "",
         /** True when edge prompts go to the embedded llama.cpp server. */
         val engineIsServer: Boolean = true,
         /** Which compute backend the edge server should use. */
@@ -614,6 +621,26 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             llamaEngine.unload()
             serverEngine.unload()
         }
+    }
+
+    /**
+     * Chooses the desktop model's reasoning mode: "" (engine default), "on" or
+     * "off".
+     *
+     * No reload is involved - this is a per-request template variable, so it takes
+     * effect on the next prompt even mid-conversation.
+     */
+    fun setRemoteThinking(mode: String) {
+        val v = if (mode in RemoteThinking.MODES) mode else RemoteThinking.DEFAULT_MODE
+        prefs.remoteThinking = v
+        _ui.update { it.copy(remoteThinking = v) }
+    }
+
+    /** Chooses the desktop model's `reasoning_effort`; "" keeps the template default. */
+    fun setRemoteReasoningEffort(effort: String) {
+        val v = if (effort in RemoteThinking.EFFORTS) effort else RemoteThinking.DEFAULT_EFFORT
+        prefs.remoteReasoningEffort = v
+        _ui.update { it.copy(remoteReasoningEffort = v) }
     }
 
     /**

@@ -2,6 +2,7 @@ package dev.eternai.app.engine
 
 import android.util.Log
 import dev.eternai.app.EternApplication
+import dev.eternai.app.data.RemoteThinking
 import dev.eternai.app.net.GatewayException
 import dev.eternai.app.tools.ToolCallAccumulator
 import dev.eternai.app.util.optStringOrNull
@@ -39,6 +40,8 @@ class GatewayEngine(private val app: EternApplication) : Engine {
             .put("stream", true)
             .put("messages", toWire(messages))
         tools?.let { body.put("tools", it) }
+        thinkingKwargs(app.prefs.remoteThinking, app.prefs.remoteReasoningEffort)
+            ?.let { body.put("chat_template_kwargs", it) }
 
         val text = StringBuilder()
         val calls = ToolCallAccumulator()
@@ -95,6 +98,26 @@ class GatewayEngine(private val app: EternApplication) : Engine {
 
     private companion object {
         const val TAG = "EternGatewayEngine"
+    }
+}
+
+/**
+ * Builds the `chat_template_kwargs` block for one remote turn, mirroring
+ * `thinking_kwargs()` in the desktop shell so both sides behave identically.
+ *
+ * Returns null when the user left both switches alone: an explicit
+ * `enable_thinking` would override a server launched with thinking forced on, so
+ * "engine default" has to send nothing rather than a default of its own.
+ * `enable_thinking: false` wins over the effort label, since a template that is
+ * not thinking has no effort to spend.
+ */
+internal fun thinkingKwargs(thinking: String, effort: String): JSONObject? {
+    val label = effort.trim().lowercase().takeIf { it in RemoteThinking.EFFORTS && it.isNotEmpty() }
+    return when (thinking) {
+        "off" -> JSONObject().put("enable_thinking", false)
+        "on" -> JSONObject().put("enable_thinking", true)
+            .also { if (label != null) it.put("reasoning_effort", label) }
+        else -> if (label != null) JSONObject().put("reasoning_effort", label) else null
     }
 }
 

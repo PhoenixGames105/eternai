@@ -29,6 +29,22 @@ enum class EdgeBackend(val id: String, val deviceName: String?, val label: Strin
 }
 
 /**
+ * Reasoning control for the desktop (high-power) model.
+ *
+ * An empty mode means "engine default": the request carries no
+ * `chat_template_kwargs` at all, so a llama.cpp server launched with thinking
+ * forced on stays forced on. The effort labels mirror
+ * `normalize_reasoning_effort()` in the desktop shell, which mirrors what the
+ * Qwen-family chat templates accept.
+ */
+object RemoteThinking {
+    const val DEFAULT_MODE = ""
+    const val DEFAULT_EFFORT = ""
+    val MODES = setOf("", "on", "off")
+    val EFFORTS = setOf("", "xhigh", "medium", "low")
+}
+
+/**
  * Where the phone remembers the gateway and its own credential.
  *
  * The device token is a long-lived bearer credential. M7a stores it in the app's
@@ -154,6 +170,34 @@ class Prefs(context: Context) {
         set(value) = sp.edit().putBoolean(KEY_EDGE_THINKING, value).apply()
 
     /**
+     * Reasoning switch for the desktop (high-power) model, sent per request as
+     * `chat_template_kwargs`. Empty means "engine default": nothing is sent, so a
+     * server launched with thinking forced on stays forced on.
+     *
+     * Unlike [edgeThinking] this needs no model reload - it is a template
+     * variable on the request, not a load-time flag.
+     */
+    var remoteThinking: String
+        get() = sp.getString(KEY_REMOTE_THINKING, RemoteThinking.DEFAULT_MODE)
+            ?.takeIf { it in RemoteThinking.MODES } ?: RemoteThinking.DEFAULT_MODE
+        set(value) {
+            val v = if (value in RemoteThinking.MODES) value else RemoteThinking.DEFAULT_MODE
+            sp.edit().putString(KEY_REMOTE_THINKING, v).apply()
+        }
+
+    /**
+     * `reasoning_effort` label for the desktop model: empty for the template's own
+     * default. Only sent while thinking is not off.
+     */
+    var remoteReasoningEffort: String
+        get() = sp.getString(KEY_REMOTE_EFFORT, RemoteThinking.DEFAULT_EFFORT)
+            ?.takeIf { it in RemoteThinking.EFFORTS } ?: RemoteThinking.DEFAULT_EFFORT
+        set(value) {
+            val v = if (value in RemoteThinking.EFFORTS) value else RemoteThinking.DEFAULT_EFFORT
+            sp.edit().putString(KEY_REMOTE_EFFORT, v).apply()
+        }
+
+    /**
      * Which on-device engine serves edge prompts.
      *
      * True (the default) runs llama.cpp's own HTTP server embedded in the app
@@ -266,6 +310,8 @@ class Prefs(context: Context) {
         const val KEY_EDGE_TOP_K = "edge_top_k"
         const val KEY_EDGE_TOP_P = "edge_top_p"
         const val KEY_EDGE_THINKING = "edge_thinking"
+        const val KEY_REMOTE_THINKING = "remote_thinking"
+        const val KEY_REMOTE_EFFORT = "remote_reasoning_effort"
         const val KEY_EDGE_SERVER = "edge_use_server"
         const val KEY_EDGE_SERVER_MIGRATED = "edge_server_migrated"
         const val KEY_EDGE_BACKEND_MIGRATED = "edge_backend_migrated"

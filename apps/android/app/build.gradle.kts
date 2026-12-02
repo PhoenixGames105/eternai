@@ -14,7 +14,9 @@ android {
         // gained aligned_alloc in 28), so the app can't claim support below it.
         minSdk = 28
         targetSdk = 35
-        versionCode = 2
+        // 3: the thinking control for the desktop model landed after v0.1.1 was
+        // first cut, and that APK was published briefly.
+        versionCode = 3
         versionName = "0.1.1"
 
         // Only arm64 for now: llama.cpp's Vulkan backend (M7b) targets arm64-v8a.
