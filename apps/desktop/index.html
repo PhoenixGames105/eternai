@@ -88,6 +88,32 @@
           </div>
           <div id="set-personality-status" class="status"></div>
 
+          <h2 class="mt">Thinking (desktop model)</h2>
+          <p class="hint">
+            Overrides the reasoning behaviour of the high-power model per request, without
+            changing how you launch llama.cpp. <em>Engine default</em> sends nothing and
+            leaves the server in charge. Off closes the thinking block; the effort level
+            only applies when thinking is on. Models whose template has no thinking switch
+            ignore both.
+          </p>
+          <label class="field">
+            <span>Thinking</span>
+            <select id="set-thinking">
+              <option value="">Engine default</option>
+              <option value="on">On</option>
+              <option value="off">Off</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Reasoning effort</span>
+            <select id="set-thinking-effort">
+              <option value="">Template default (xhigh)</option>
+              <option value="xhigh">Extra high</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low</option>
+            </select>
+          </label>
+
           <h2 class="mt">Pairing (phone)</h2>
           <p class="hint">
             Generate a one-time code, then scan the QR from the Android app. Choose

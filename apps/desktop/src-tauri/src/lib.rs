@@ -77,6 +77,60 @@ pub struct ChatRequest {
     /// message and is never part of the stored transcript.
     #[serde(default)]
     pub personality: Option<String>,
+    /// Reasoning control for thinking-capable engines. `None` leaves the
+    /// engine's template default untouched; otherwise these become
+    /// `chat_template_kwargs` on the engine request, so the switch lives in
+    /// the app rather than in llama.cpp launch flags.
+    #[serde(default)]
+    pub thinking: Option<bool>,
+    /// `xhigh` | `medium` | `low` — only meaningful when the template supports
+    /// `reasoning_effort`. Ignored when `thinking` is `Some(false)`.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+}
+
+/// Validates a reasoning-effort label against what the Qwen-family templates
+/// accept. Returns the lowercase label, or an error naming the valid values.
+fn normalize_reasoning_effort(raw: &str) -> Result<String, String> {
+    let v = raw.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "xhigh" | "medium" | "low" => Ok(v),
+        _ => Err("reasoning_effort must be one of: xhigh, medium, low".into()),
+    }
+}
+
+/// Builds the `chat_template_kwargs` block for one turn.
+///
+/// Absent settings are absent from the body: an explicit `enable_thinking`
+/// would override a server launched with thinking forced on, and the user
+/// asked for a switch, not a new default. `enable_thinking: false` wins over
+/// `reasoning_effort`, since a template that is not thinking has no effort to
+/// spend.
+fn thinking_kwargs(
+    thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
+) -> Result<Option<Value>, String> {
+    let effort = reasoning_effort
+        .map(normalize_reasoning_effort)
+        .transpose()?;
+    let mut kwargs = serde_json::Map::new();
+    match thinking {
+        Some(false) => {
+            kwargs.insert("enable_thinking".into(), json!(false));
+        }
+        Some(true) => {
+            kwargs.insert("enable_thinking".into(), json!(true));
+            if let Some(e) = effort {
+                kwargs.insert("reasoning_effort".into(), json!(e));
+            }
+        }
+        None => {
+            if let Some(e) = effort {
+                kwargs.insert("reasoning_effort".into(), json!(e));
+            }
+        }
+    }
+    Ok((!kwargs.is_empty()).then(|| Value::Object(kwargs)))
 }
 
 // -- simple request/response commands --------------------------------------
@@ -353,6 +407,8 @@ async fn chat_send(
         model,
         temperature,
         personality,
+        thinking,
+        reasoning_effort,
     } = req;
     let personality = personality.unwrap_or_default();
     if personality.chars().count() > 2000 {
@@ -364,6 +420,11 @@ async fn chat_send(
     }
     if let Some(t) = temperature {
         options["temperature"] = json!(t);
+    }
+    // Thinking is a template variable, not a server flag: the gateway proxies
+    // bodies untouched, so the kwargs ride along here and reach the engine.
+    if let Some(kwargs) = thinking_kwargs(thinking, reasoning_effort.as_deref())? {
+        options["chat_template_kwargs"] = kwargs;
     }
 
     let cancel = turns.register(&id);
@@ -510,6 +571,25 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_kwargs_follow_the_switch() {
+        assert_eq!(thinking_kwargs(None, None).unwrap(), None);
+        assert_eq!(
+            thinking_kwargs(Some(false), Some("low")).unwrap(),
+            Some(json!({ "enable_thinking": false })),
+            "off must win over effort"
+        );
+        assert_eq!(
+            thinking_kwargs(Some(true), Some(" Medium ")).unwrap(),
+            Some(json!({ "enable_thinking": true, "reasoning_effort": "medium" }))
+        );
+        assert_eq!(
+            thinking_kwargs(None, Some("xhigh")).unwrap(),
+            Some(json!({ "reasoning_effort": "xhigh" }))
+        );
+        assert!(thinking_kwargs(Some(true), Some("ultra")).is_err());
+    }
 
     #[test]
     fn urlencoding_escapes_spaces_and_keeps_journal_names() {

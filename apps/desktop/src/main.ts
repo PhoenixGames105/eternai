@@ -12,10 +12,19 @@ interface Conn {
 
 const CONN_KEY = "eternai.conn";
 const PERSONALITY_KEY = "eternai.personality";
+const THINKING_KEY = "eternai.thinking";
 
 interface PersonalitySetting {
   value: string;
   updated_at: number;
+}
+
+// Thinking control for the desktop (high-power) model. "" means "leave the
+// engine's template default alone"; the values map onto the template kwargs
+// `enable_thinking` / `reasoning_effort`.
+interface ThinkingSetting {
+  mode: "" | "on" | "off";
+  effort: "" | "xhigh" | "medium" | "low";
 }
 
 function loadConn(): Conn {
@@ -33,6 +42,33 @@ function loadConn(): Conn {
 
 let conn = loadConn();
 let personality = loadPersonality();
+let thinking = loadThinking();
+
+function loadThinking(): ThinkingSetting {
+  try {
+    const raw = localStorage.getItem(THINKING_KEY);
+    if (raw) {
+      const saved = JSON.parse(raw) as Partial<ThinkingSetting>;
+      const modes = ["", "on", "off"] as const;
+      const efforts = ["", "xhigh", "medium", "low"] as const;
+      return {
+        mode: modes.includes(saved.mode as ThinkingSetting["mode"])
+          ? (saved.mode as ThinkingSetting["mode"])
+          : "",
+        effort: efforts.includes(saved.effort as ThinkingSetting["effort"])
+          ? (saved.effort as ThinkingSetting["effort"])
+          : "",
+      };
+    }
+  } catch {
+    /* fall through to the engine default */
+  }
+  return { mode: "", effort: "" };
+}
+
+function saveThinking() {
+  localStorage.setItem(THINKING_KEY, JSON.stringify(thinking));
+}
 
 function loadPersonality(): PersonalitySetting {
   try {
@@ -320,7 +356,13 @@ async function sendChat(text: string) {
     }
     await invoke("chat_send", {
       conn,
-      req: { id, messages: history, personality: activePersonality },
+      req: {
+        id,
+        messages: history,
+        personality: activePersonality,
+        thinking: thinking.mode === "" ? null : thinking.mode === "on",
+        reasoning_effort: thinking.mode === "off" ? null : thinking.effort || null,
+      },
     });
     done();
     streaming = false;
@@ -567,6 +609,28 @@ document.getElementById("set-personality-save")!.addEventListener("click", async
     setPersonalityStatus.textContent = `Saved locally; sync pending: ${String(err)}`;
   }
 });
+
+const setThinking = document.getElementById("set-thinking") as HTMLSelectElement | null;
+const setThinkingEffort = document.getElementById("set-thinking-effort") as HTMLSelectElement | null;
+
+if (setThinking && setThinkingEffort) {
+  setThinking.value = thinking.mode;
+  setThinkingEffort.value = thinking.effort;
+  const effortEnabled = () => {
+    // Effort is meaningless once the template is told not to think.
+    setThinkingEffort.disabled = thinking.mode === "off";
+  };
+  effortEnabled();
+  setThinking.addEventListener("change", () => {
+    thinking = { ...thinking, mode: setThinking.value as ThinkingSetting["mode"] };
+    saveThinking();
+    effortEnabled();
+  });
+  setThinkingEffort.addEventListener("change", () => {
+    thinking = { ...thinking, effort: setThinkingEffort.value as ThinkingSetting["effort"] };
+    saveThinking();
+  });
+}
 
 document.getElementById("set-save")!.addEventListener("click", () => {
   conn = { base: setBase.value.trim().replace(/\/+$/, ""), token: setToken.value.trim() };
