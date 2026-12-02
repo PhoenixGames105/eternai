@@ -1332,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "etern-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "etern-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "etern-core",
  "futures-util",
@@ -1361,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "etern-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "etern-core",
  "serde",
@@ -1373,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "etern-gateway"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "axum-server",
