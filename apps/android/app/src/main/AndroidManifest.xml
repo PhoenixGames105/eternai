@@ -12,6 +12,14 @@
     <!-- M7c voice I/O. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- Keeps a generation alive while the screen is off (StreamingService). -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- API 33+: without it the in-progress notification is hidden. The service
+         still runs either way, so this is asked for, never required. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <!-- Android 11+ package visibility: without this the platform speech
          recogniser is invisible and isRecognitionAvailable() returns false. -->
     <queries>
@@ -33,6 +41,15 @@
         android:theme="@style/Theme.EternAI"
         android:networkSecurityConfig="@xml/network_security_config"
         android:usesCleartextTraffic="false">
+
+        <service
+            android:name=".StreamingService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps one AI reply generating while the screen is off" />
+        </service>
 
         <activity
             android:name=".MainActivity"

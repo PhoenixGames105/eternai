@@ -150,12 +150,21 @@ class EternApplication : Application() {
         return syncMutex.withLock { syncLocked() }
     }
 
+    /**
+     * Marks a turn in flight and holds the device awake for it.
+     *
+     * The wake lock covers local generation as well as remote: dozing suspends
+     * the CPU too, so a screen-off prompt to the edge model would stall in the
+     * same way a gateway stream does.
+     */
     suspend fun beginTurn() {
         syncMutex.withLock { turnInProgress = true }
+        StreamingService.start(this)
     }
 
     suspend fun endTurn() {
         syncMutex.withLock { turnInProgress = false }
+        StreamingService.stop(this)
     }
 
     suspend fun appendTurn(turn: dev.eternai.core.SyncTurnDto) {

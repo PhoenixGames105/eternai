@@ -30,28 +30,53 @@ class GatewayClient(private val prefs: Prefs) {
     @Volatile
     private var cached: Pair<String, OkHttpClient>? = null
 
+    /**
+     * Streaming variant. A big prompt is prefilled before the first token
+     * arrives, and at 200k context that gap can outlast the ordinary read
+     * timeout — which would look exactly like a dead network. Connect stays
+     * short so an unreachable gateway still fails fast.
+     */
+    @Volatile
+    private var cachedStream: Pair<String, OkHttpClient>? = null
+
     private val json = "application/json; charset=utf-8".toMediaType()
 
-    private fun client(): Pair<String, OkHttpClient> {
-        val pin = prefs.certPin?.takeIf { it.isNotBlank() }
-            ?: throw GatewayException(message = "not paired: no certificate pin")
-        cached?.let { if (it.first == pin) return it }
-
+    private fun pinnedClient(pin: String, readTimeoutSeconds: Long): OkHttpClient {
         val trust = PinnedTrustManager(pin)
         val sslContext = SSLContext.getInstance("TLS").apply {
             init(null, arrayOf<X509TrustManager>(trust), null)
         }
-        val built = OkHttpClient.Builder()
+        return OkHttpClient.Builder()
             .sslSocketFactory(sslContext.socketFactory, trust)
             .hostnameVerifier(PinningHostnameVerifier)
             .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(180, TimeUnit.SECONDS)
+            .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             // A dead gateway should fail fast; the probe drives failover.
             .retryOnConnectionFailure(false)
             .build()
+    }
+
+    private fun pinned(pin: String): Pair<String, OkHttpClient> {
+        cached?.let { if (it.first == pin) return it }
+        val built = pinnedClient(pin, READ_TIMEOUT_SECONDS)
         cached = pin to built
         return cached!!
+    }
+
+    private fun client(): Pair<String, OkHttpClient> {
+        val pin = prefs.certPin?.takeIf { it.isNotBlank() }
+            ?: throw GatewayException(message = "not paired: no certificate pin")
+        return pinned(pin)
+    }
+
+    private fun streamClient(): Pair<String, OkHttpClient> {
+        val pin = prefs.certPin?.takeIf { it.isNotBlank() }
+            ?: throw GatewayException(message = "not paired: no certificate pin")
+        cachedStream?.let { if (it.first == pin) return it }
+        val built = pinnedClient(pin, STREAM_READ_TIMEOUT_SECONDS)
+        cachedStream = pin to built
+        return cachedStream!!
     }
 
     private fun baseUrl(): String {
@@ -63,6 +88,7 @@ class GatewayClient(private val prefs: Prefs) {
     /** Drops the cached client so a new pin takes effect immediately. */
     fun invalidate() {
         cached = null
+        cachedStream = null
     }
 
     /**
@@ -190,7 +216,7 @@ class GatewayClient(private val prefs: Prefs) {
         bodyJson: String,
         onDelta: (String) -> Unit,
     ): Boolean {
-        val (_, c) = client()
+        val (_, c) = streamClient()
         cancelledByUser = false
         val request = Request.Builder()
             .url(baseUrl() + "/v1/chat/completions")
@@ -244,5 +270,16 @@ class GatewayClient(private val prefs: Prefs) {
         } catch (e: javax.net.ssl.SSLException) {
             throw GatewayException(message = "tls: ${e.message}", cause = e)
         }
+    }
+
+    private companion object {
+        const val READ_TIMEOUT_SECONDS = 180L
+
+        /**
+         * Long enough for a full 200k-context prefill plus a long reply with no
+         * intermediate bytes. Silence is not death: only a stream that stops for
+         * this long is treated as a lost connection.
+         */
+        const val STREAM_READ_TIMEOUT_SECONDS = 900L
     }
 }
