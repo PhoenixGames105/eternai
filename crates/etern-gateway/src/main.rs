@@ -48,7 +48,7 @@ mod window;
 
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -242,7 +242,15 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/health", get(handle_health))
         .route("/props", get(handle_props))
         .route("/v1/models", get(proxy::handle_models))
-        .route("/v1/chat/completions", post(proxy::handle_chat_completions))
+        // A prompt aimed at the full desktop window is far bigger than axum's
+        // 2 MB default: 200k tokens of JSON easily exceeds it, and the phone now
+        // sends the whole transcript rather than an 8k slice. The engine itself
+        // bounds how much of it is usable.
+        .route(
+            "/v1/chat/completions",
+            post(proxy::handle_chat_completions)
+                .layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)),
+        )
         .route("/tokenize", post(handle_tokenize))
         .route("/etern/edge-window", post(handle_edge_window))
         .route("/etern/search", get(handle_search))
@@ -468,6 +476,14 @@ pub struct SearchParams {
 /// Cap so a client cannot ask the store for the whole corpus in one shot.
 const MAX_SEARCH_LIMIT: usize = 100;
 const DEFAULT_SEARCH_LIMIT: usize = 20;
+
+/// Body ceiling for `/v1/chat/completions`.
+///
+/// Sized for a full-context prompt: 262k tokens at a pessimistic ~40 bytes of JSON per
+/// token (escaping inflates code and markdown) is ~10 MB, so 32 MB leaves room for a
+/// 200k-token conversation with heavy tool payloads without letting a client make the
+/// gateway buffer unbounded data.
+const MAX_CHAT_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 /// Full-text search over the canonical store (FTS5 sidecar). The store is the
 /// source of truth; the index is a rebuildable projection, so a hit always

@@ -386,8 +386,22 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
 
-                if (engine !== gatewayEngine) {
-                    val personalityOverhead = PersonalityPrompt.estimatedTokens(prefs.personality)
+                val personalityOverhead = PersonalityPrompt.estimatedTokens(prefs.personality)
+                val promptMessages: List<MessageDto> = if (engine === gatewayEngine) {
+                    // The desktop model has the whole context window, so it gets the
+                    // whole transcript the phone holds — not the 8k slice kept for the
+                    // edge model. Prompting it with the edge window is what made the
+                    // 200k model forget the conversation almost immediately. The edge
+                    // window itself is left untouched: a failover mid-conversation
+                    // still has to land on a budget the phone can actually serve.
+                    disposeWindow(
+                        localContext.turnsForEdgeWindow(),
+                        highPowerContext(probe.health?.nCtx ?: 0),
+                        HIGH_POWER_RESPONSE_RESERVE,
+                        OutboxSync.DEFAULT_EDGE_OVERHEAD + personalityOverhead,
+                        null,
+                    ).turns.flatMap { it.messages }
+                } else {
                     val edgeWindow = disposeWindow(
                         localContext.turnsForEdgeWindow(),
                         OutboxSync.DEFAULT_EDGE_CTX,
@@ -396,11 +410,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         null,
                     )
                     localContext.setWindow(edgeWindow.turns)
+                    localContext.messages()
                 }
 
                 val messages = buildList {
                     PersonalityPrompt.message(prefs.personality)?.let(::add)
-                    addAll(localContext.messages())
+                    addAll(promptMessages)
                     add(MessageDto("user", text, null, null, null))
                 }
                 // StateFlow.update is atomic, so the stream callback can stay on the IO thread.
@@ -919,6 +934,26 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
 /** Role for the single bubble that holds a turn's tool calls. */
 internal const val ROLE_TOOLS = "tools"
+
+/**
+ * Tokens held back for the desktop model's reply when sizing a high-power prompt.
+ * Generous enough for a long answer plus a tool call, small next to a 200k window.
+ */
+internal const val HIGH_POWER_RESPONSE_RESERVE = 2048L
+
+/** Assumed desktop window until a health probe reports the real one. */
+private const val DEFAULT_HIGH_POWER_CTX = 8192L
+
+/**
+ * Context budget for a prompt aimed at the desktop model.
+ *
+ * The gateway publishes the engine's `n_ctx` in `/health`, so the phone normally knows the
+ * real window. Before the first successful probe it assumes the edge budget rather than
+ * guessing high: overrunning a window the model cannot serve is a hard failure, while
+ * underusing it only costs memory.
+ */
+internal fun highPowerContext(nCtx: Long): Long =
+    maxOf(if (nCtx > 0) nCtx else DEFAULT_HIGH_POWER_CTX, OutboxSync.DEFAULT_EDGE_CTX)
 
 /** Longest tool payload shown in the expanded group. */
 private const val MAX_DETAIL_CHARS = 240

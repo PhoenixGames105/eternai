@@ -1,0 +1,28 @@
+package dev.eternai.app.viewmodel
+
+import dev.eternai.app.sync.OutboxSync
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class HighPowerContextTest {
+
+    @Test
+    fun usesTheEngineWindowReportedByHealth() {
+        assertEquals(262_144L, highPowerContext(262_144))
+    }
+
+    @Test
+    fun fallsBackToTheEdgeBudgetBeforeTheFirstProbe() {
+        // Guessing high would overrun a window the model cannot serve; guessing
+        // the known-safe edge budget only costs memory.
+        assertEquals(OutboxSync.DEFAULT_EDGE_CTX, highPowerContext(0))
+        assertEquals(OutboxSync.DEFAULT_EDGE_CTX, highPowerContext(-1))
+    }
+
+    @Test
+    fun neverAsksForLessThanTheEdgeBudgetCanHold() {
+        // A desktop engine started with a tiny window must not shrink the prompt
+        // below what the edge path already assumes, or disposeWindow rejects it.
+        assertEquals(OutboxSync.DEFAULT_EDGE_CTX, highPowerContext(1_024))
+    }
+}
