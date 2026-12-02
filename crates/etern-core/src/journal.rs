@@ -74,7 +74,13 @@ impl Journal {
         let turns = self
             .store
             .turns_between(from.timestamp_millis(), to.timestamp_millis())?;
-        let chat: Vec<&Turn> = turns.iter().filter(|t| t.kind == TurnKind::Chat).collect();
+        // Phone-originated turns land in the store as `sync`, not `chat`. A day
+        // spent entirely offline is still a day worth journaling, so both kinds
+        // count; only the journal's own bookkeeping turns are ignored.
+        let chat: Vec<&Turn> = turns
+            .iter()
+            .filter(|t| matches!(t.kind, TurnKind::Chat | TurnKind::Sync))
+            .collect();
         if chat.is_empty() {
             return Ok(DailyOutcome::SkippedEmpty);
         }
@@ -470,6 +476,32 @@ mod tests {
             .unwrap();
         assert!(matches!(again, DailyOutcome::AlreadyWritten { .. }));
         assert_eq!(std::fs::read_dir(j.dir()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn offline_only_day_is_journaled() {
+        // Phone turns arrive as `sync`; a day with no desktop chat must still
+        // produce a daily entry, otherwise offline days silently vanish.
+        let dir = tempfile::TempDir::new().unwrap();
+        let (j, store) = journal(&dir);
+        let mut t = Turn::new(
+            TurnKind::Sync,
+            "pixel",
+            1,
+            vec![Message::user("where am i"), Message::assistant("at home")],
+        );
+        t.ts = ts(2026, 7, 29, 9, 0).timestamp_millis();
+        store.insert_turn(&t).unwrap();
+
+        let out = j
+            .write_daily(ts(2026, 7, 29, 20, 0), &ExtractiveSummarizer::default())
+            .unwrap();
+        let DailyOutcome::Written { turns, .. } = out else {
+            panic!("expected Written, got {out:?}");
+        };
+        assert_eq!(turns, 1);
+        let text = std::fs::read_to_string(j.dir().join("2026-07-29.txt")).unwrap();
+        assert!(text.contains("User: where am i"));
     }
 
     #[test]
