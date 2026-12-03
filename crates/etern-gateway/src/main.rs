@@ -35,6 +35,8 @@ mod config;
 mod engine;
 mod fetch;
 mod health;
+mod image_api;
+mod imagegen;
 mod journal;
 mod journal_api;
 mod props;
@@ -260,6 +262,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .merge(sync_api::routes())
         .merge(turns_api::routes())
         .merge(pairing_api::routes())
+        .merge(image_api::routes())
         .with_state(state)
 }
 
@@ -553,8 +556,10 @@ async fn handle_search(
 }
 
 /// Builds the desktop tool runtime from config: the sandbox is rooted at
-/// `tool_root` (exposing `Journal/`, `memory/`, `inbox/`), and `web_search` is
-/// backed by SearXNG when configured, else always reports `no_network`.
+/// `tool_root` (exposing `Journal/`, `memory/`, `inbox/`, `images/`),
+/// `web_search` is backed by SearXNG when configured, else always reports
+/// `no_network`, and `generate_image` is backed by the Stable Diffusion web UI
+/// at `--sd` (defaulted), or removed from the tool set when disabled.
 fn build_tool_runtime(cfg: &GatewayConfig) -> Arc<ToolRuntime> {
     let sandbox = etern_core::Sandbox::desktop(&cfg.tool_root).unwrap_or_else(|e| {
         panic!("cannot open tool sandbox {}: {e}", cfg.tool_root.display())
@@ -569,11 +574,20 @@ fn build_tool_runtime(cfg: &GatewayConfig) -> Arc<ToolRuntime> {
             Arc::new(UnavailableSearcher) as Arc<dyn etern_core::WebSearcher>
         }
     };
-    Arc::new(
-        ToolRuntime::new(DeviceProfile::Desktop, sandbox, searcher)
-            .unwrap_or_else(|e| panic!("cannot init tool runtime: {e}"))
-            .with_fetcher(Arc::new(fetch::HttpFetcher::new())),
-    )
+    let runtime = ToolRuntime::new(DeviceProfile::Desktop, sandbox, searcher)
+        .unwrap_or_else(|e| panic!("cannot init tool runtime: {e}"))
+        .with_fetcher(Arc::new(fetch::HttpFetcher::new()));
+    let runtime = match cfg.sd_url.as_deref() {
+        Some(base) => {
+            tracing::info!(sd = %base, "generate_image enabled");
+            runtime.with_generator(Arc::new(imagegen::SdImageGenerator::new(base)))
+        }
+        None => {
+            tracing::info!("image server disabled; generate_image is not advertised");
+            runtime.disable_tool(etern_core::tool::GENERATE_IMAGE)
+        }
+    };
+    Arc::new(runtime)
 }
 
 /// Advertise tool definitions (the OpenAI `tools` array) so a client can pass
@@ -602,7 +616,7 @@ async fn handle_tools(
                 .into_response();
         }
     };
-    Json(etern_core::tools::definitions_for(profile)).into_response()
+    Json(state.tools.definitions_for_profile(profile)).into_response()
 }
 
 /// Query parameters of `GET /etern/tools`.

@@ -38,6 +38,7 @@ pub mod tool {
     pub const REMEMBER: &str = "remember";
     pub const GREP: &str = "grep";
     pub const FETCH_PAGE: &str = "fetch_page";
+    pub const GENERATE_IMAGE: &str = "generate_image";
 }
 
 /// How many times the harness may re-prompt the model after a *retryable*
@@ -97,9 +98,11 @@ impl Sandbox {
         Ok(Sandbox { root, allowed: dirs })
     }
 
-    /// The desktop jail: `Journal/`, `memory/`, `inbox/` under the working dir.
+    /// The desktop jail: `Journal/`, `memory/`, `inbox/`, `images/` under the
+    /// working dir. `images/` is where `generate_image` writes, and is exposed
+    /// so `list_dir` can see what has been made.
     pub fn desktop(root: impl AsRef<Path>) -> CoreResult<Self> {
-        Sandbox::new(root, &["Journal", "memory", "inbox"])
+        Sandbox::new(root, &["Journal", "memory", "inbox", "images"])
     }
 
     /// The phone jail: the app-scoped directory in its entirety. The root is
@@ -315,6 +318,25 @@ pub fn desktop_tools() -> Vec<ToolSpec> {
                 "required": ["url"]
             }),
         },
+        ToolSpec {
+            name: tool::GENERATE_IMAGE,
+            description: "Generate an image from a text description using the local Stable Diffusion \
+                          server, and save it under images/ in the workspace. Only available while the \
+                          desktop image server is reachable. Returns the saved path, which the user can \
+                          open; describe what you made rather than claiming to see it.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "minLength": 1, "description": "What to draw, in as much visual detail as you can."},
+                    "negative_prompt": {"type": "string", "description": "What to avoid (e.g. \"text, watermark, extra fingers\")."},
+                    "width": {"type": "integer", "minimum": 64, "maximum": 2048, "description": "Width in pixels (default 512). Smaller is less likely to run out of VRAM."},
+                    "height": {"type": "integer", "minimum": 64, "maximum": 2048, "description": "Height in pixels (default 512)."},
+                    "steps": {"type": "integer", "minimum": 1, "maximum": 150, "description": "Sampling steps (default 20)."},
+                    "seed": {"type": "integer", "minimum": -1, "description": "Seed; -1 or omitted picks a new one each time."}
+                },
+                "required": ["prompt"]
+            }),
+        },
     ]
 }
 
@@ -326,8 +348,16 @@ pub fn desktop_tools() -> Vec<ToolSpec> {
 pub fn edge_tools() -> Vec<ToolSpec> {
     desktop_tools()
         .into_iter()
-        .filter(|s| matches!(s.name, tool::READ_FILE | tool::WRITE_FILE | tool::REMEMBER))
+        .filter(|s| is_edge_tool(s.name))
         .collect()
+}
+
+/// True for the tools a phone can honour itself. `web_search` is excluded
+/// because the SearXNG instance lives on the desktop, and `generate_image`
+/// because the image server does too — both are reachable exactly when the
+/// phone would be using the high-power model anyway.
+pub fn is_edge_tool(name: &str) -> bool {
+    matches!(name, tool::READ_FILE | tool::WRITE_FILE | tool::REMEMBER)
 }
 
 /// The tool set for a device profile.
@@ -614,6 +644,60 @@ impl PageFetcher for UnavailableFetcher {
 }
 
 // ---------------------------------------------------------------------------
+// Image generation
+// ---------------------------------------------------------------------------
+
+/// Parameters for one generation request, already validated and clamped.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageRequest {
+    pub prompt: String,
+    pub negative_prompt: String,
+    pub width: u32,
+    pub height: u32,
+    pub steps: u32,
+    /// `-1` means "pick one", which the backend resolves so the result can
+    /// report what actually produced the picture.
+    pub seed: i64,
+}
+
+/// The outcome of an image generation. `Unavailable` is a *successful* tool
+/// call with an explicit reason — the image server being down, out of VRAM, or
+/// not configured is the normal case when the user is away or the GPU is busy,
+/// and the model must report that rather than describe a picture it did not
+/// receive.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImageGenOutcome {
+    /// PNG bytes as the server produced them.
+    Generated {
+        image: Vec<u8>,
+        width: u32,
+        height: u32,
+        seed: i64,
+        model: String,
+    },
+    /// The server cannot serve this request right now — not configured, not
+    /// reachable, or out of VRAM.
+    Unavailable(String),
+    /// The request was accepted but failed.
+    Error(String),
+}
+
+/// Image-generation backend. Implemented in the gateway against a Stable
+/// Diffusion web UI; the core ships [`UnavailableImageGenerator`].
+pub trait ImageGenerator: Send + Sync {
+    fn generate(&self, req: &ImageRequest) -> ImageGenOutcome;
+}
+
+/// A generator used when no image server is configured.
+pub struct UnavailableImageGenerator;
+
+impl ImageGenerator for UnavailableImageGenerator {
+    fn generate(&self, _req: &ImageRequest) -> ImageGenOutcome {
+        ImageGenOutcome::Unavailable("no image server is configured on this desktop".into())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // MEMORY.md (the `remember` target)
 // ---------------------------------------------------------------------------
 
@@ -800,6 +884,7 @@ pub struct ToolRuntime {
     memory: MemoryStore,
     searcher: Arc<dyn WebSearcher>,
     fetcher: Arc<dyn PageFetcher>,
+    generator: Arc<dyn ImageGenerator>,
 }
 
 impl ToolRuntime {
@@ -815,6 +900,7 @@ impl ToolRuntime {
             memory,
             searcher,
             fetcher: Arc::new(UnavailableFetcher),
+            generator: Arc::new(UnavailableImageGenerator),
         })
     }
 
@@ -824,9 +910,41 @@ impl ToolRuntime {
         self
     }
 
+    /// Attach a real image-generation backend (the gateway does this at
+    /// startup when `--sd` is configured).
+    pub fn with_generator(mut self, generator: Arc<dyn ImageGenerator>) -> Self {
+        self.generator = generator;
+        self
+    }
+
+    /// Removes a tool from the advertised set, so `validate_call` refuses it
+    /// too. Used when a backend the tool depends on is switched off — a model
+    /// that is never told about `generate_image` cannot waste a round trying it.
+    pub fn disable_tool(mut self, name: &str) -> Self {
+        self.specs.retain(|s| s.name != name);
+        self
+    }
+
     /// The tool declarations to advertise to the model for this profile.
     pub fn specs(&self) -> &[ToolSpec] {
         &self.specs
+    }
+
+    /// Definitions to advertise for `profile`, derived from *this* runtime
+    /// rather than the static list: a tool whose backend is switched off is
+    /// absent from `specs`, and the edge profile is additionally reduced to
+    /// what a phone can execute itself.
+    pub fn definitions_for_profile(&self, profile: DeviceProfile) -> Value {
+        let specs: Vec<ToolSpec> = match profile {
+            DeviceProfile::Desktop => self.specs.clone(),
+            DeviceProfile::Edge => self
+                .specs
+                .iter()
+                .filter(|s| is_edge_tool(s.name))
+                .cloned()
+                .collect(),
+        };
+        serialize_specs(&specs)
     }
 
     /// Serialises the specs into the OpenAI `tools` array shape.
@@ -863,6 +981,7 @@ impl ToolRuntime {
             tool::REMEMBER => self.remember(args, model, turn_id, now_ms),
             tool::GREP => self.grep(args),
             tool::FETCH_PAGE => self.fetch_page(args),
+            tool::GENERATE_IMAGE => self.generate_image(args, now_ms),
             other => Err(ToolError::unknown(other)),
         }
     }
@@ -1092,6 +1211,59 @@ impl ToolRuntime {
         }
     }
 
+    /// Generates a picture and saves it under `images/` in the sandbox.
+    ///
+    /// The bytes are written to disk and only the *path* is returned: a PNG is
+    /// far too large to put in a transcript, and the transcript must stay
+    /// replayable and syncable as text. When the server is unreachable or the
+    /// GPU is busy this is a successful call carrying `unavailable`, so the
+    /// model tells the user rather than inventing a description of an image
+    /// that was never made.
+    fn generate_image(&self, args: &Value, now_ms: i64) -> Result<ToolResult, ToolError> {
+       let prompt = arg_str(args, "prompt").trim();
+       if prompt.is_empty() {
+           return Err(ToolError::validation("prompt must not be empty"));
+       }
+       let req = ImageRequest {
+           prompt: prompt.to_string(),
+           negative_prompt: arg_str(args, "negative_prompt").trim().to_string(),
+           width: args.get("width").and_then(Value::as_u64).unwrap_or(512) as u32,
+           height: args.get("height").and_then(Value::as_u64).unwrap_or(512) as u32,
+           steps: args.get("steps").and_then(Value::as_u64).unwrap_or(20) as u32,
+           seed: args.get("seed").and_then(Value::as_i64).unwrap_or(-1),
+       };
+
+       match self.generator.generate(&req) {
+           ImageGenOutcome::Generated { image, width, height, seed, model } => {
+               let dir = self.sandbox.root().join("images");
+               std::fs::create_dir_all(&dir)
+                   .map_err(|e| ToolError::execution(format!("{}: {e}", dir.display())))?;
+               let name = format!("{}-{}.png", stamp_filename(now_ms), slug(prompt));
+               let path = dir.join(&name);
+               std::fs::write(&path, &image)
+                   .map_err(|e| ToolError::execution(format!("{}: {e}", path.display())))?;
+               Ok(ToolResult::new(json!({
+                   "status": "ok",
+                   "path": format!("images/{name}"),
+                   "bytes": image.len(),
+                   "width": width,
+                   "height": height,
+                   "seed": seed,
+                   "model": model,
+                   "prompt": req.prompt,
+                   "note": "Saved to the path above. The user can open it; you have not seen it."
+               })))
+           }
+           ImageGenOutcome::Unavailable(reason) => Ok(ToolResult::new(json!({
+               "status": "unavailable",
+               "reason": reason,
+               "note": "No image was generated. Tell the user why and do not describe an \
+                        image you did not receive."
+           }))),
+           ImageGenOutcome::Error(e) => Err(ToolError::execution(format!("image generation failed: {e}"))),
+       }
+    }
+
     fn remember(
         &self,
         args: &Value,
@@ -1120,6 +1292,38 @@ impl ToolRuntime {
 
 fn arg_str<'a>(args: &'a Value, key: &str) -> &'a str {
     args.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// `YYYYMMDD-HHMMSS` in local time, for generated filenames that sort
+/// chronologically and cannot collide with a journal name.
+fn stamp_filename(now_ms: i64) -> String {
+    use chrono::{Local, TimeZone};
+    match Local.timestamp_millis_opt(now_ms).single() {
+        Some(dt) => dt.format("%Y%m%d-%H%M%S").to_string(),
+        None => format!("epoch{now_ms}"),
+    }
+}
+
+/// Short filesystem-safe handle derived from a prompt, used to make generated
+/// filenames recognisable. Falls back to `image` when nothing usable remains.
+fn slug(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let mut out: String = out.chars().take(32).collect();
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "image".to_string()
+    } else {
+        out
+    }
 }
 
 /// Depth-first walk yielding regular files under `dir`. Skips hidden entries
@@ -1344,11 +1548,12 @@ mod tests {
     #[test]
     fn desktop_has_all_tools_edge_is_reduced() {
         let desktop: Vec<_> = desktop_tools().into_iter().map(|s| s.name).collect();
-        assert_eq!(desktop.len(), 7);
+        assert_eq!(desktop.len(), 8);
         assert!(desktop.contains(&tool::WEB_SEARCH));
         assert!(desktop.contains(&tool::LIST_DIR));
         assert!(desktop.contains(&tool::GREP));
         assert!(desktop.contains(&tool::FETCH_PAGE));
+        assert!(desktop.contains(&tool::GENERATE_IMAGE));
 
         let edge: Vec<_> = edge_tools().into_iter().map(|s| s.name).collect();
         assert_eq!(edge, vec![tool::READ_FILE, tool::WRITE_FILE, tool::REMEMBER]);
@@ -1356,6 +1561,9 @@ mod tests {
         assert!(!edge.contains(&tool::LIST_DIR));
         assert!(!edge.contains(&tool::GREP));
         assert!(!edge.contains(&tool::FETCH_PAGE));
+        // The image server lives on the desktop, so the phone must not be told
+        // about a tool it cannot honour offline.
+        assert!(!edge.contains(&tool::GENERATE_IMAGE));
     }
 
     #[test]
@@ -1364,12 +1572,32 @@ mod tests {
         let rt = runtime(tmp.path(), DeviceProfile::Desktop);
         let defs = rt.tool_definitions();
         let arr = defs.as_array().unwrap();
-        assert_eq!(arr.len(), 7);
+        assert_eq!(arr.len(), 8);
         for entry in arr {
             assert_eq!(entry["type"], "function");
             assert!(entry["function"]["name"].is_string());
             assert!(entry["function"]["parameters"].is_object());
         }
+    }
+
+    /// A switched-off backend must remove the tool from *both* the advertised
+    /// set and validation, so a model can never spend a round on it.
+    #[test]
+    fn disabling_a_tool_removes_it_from_specs_and_validation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = runtime(tmp.path(), DeviceProfile::Desktop)
+            .disable_tool(tool::GENERATE_IMAGE);
+        let names: Vec<_> = rt.specs().iter().map(|s| s.name).collect();
+        assert!(!names.contains(&tool::GENERATE_IMAGE));
+        assert_eq!(rt.specs().len(), 7);
+        let err = rt
+            .validate_call(tool::GENERATE_IMAGE, &json!({"prompt": "a cat"}))
+            .unwrap_err();
+        assert_eq!(err.kind, ToolErrorKind::UnknownTool);
+        assert!(err.retryable, "the model should get its one automatic retry");
+        // The edge projection follows the runtime, not the static list.
+        let edge = rt.definitions_for_profile(DeviceProfile::Edge);
+        assert_eq!(edge.as_array().unwrap().len(), 3);
     }
 
     #[test]
@@ -1461,7 +1689,7 @@ mod tests {
             .collect();
 
         assert_eq!(out.content["path"], ".");
-        assert_eq!(names, vec!["Journal", "inbox", "memory"]);
+        assert_eq!(names, vec!["Journal", "images", "inbox", "memory"]);
     }
 
     // -- web_search ---------------------------------------------------------
@@ -1694,5 +1922,128 @@ mod tests {
         let error = store.merge(&format!("- {}\n", "x".repeat(40))).unwrap_err();
         assert!(error.to_string().contains("exceeding the 8 token cap"));
         assert_eq!(store.read().unwrap(), "- existing fact\n");
+    }
+
+    // -- generate_image -----------------------------------------------------
+
+    struct FixedGenerator(ImageGenOutcome);
+
+    impl ImageGenerator for FixedGenerator {
+        fn generate(&self, _req: &ImageRequest) -> ImageGenOutcome {
+            self.0.clone()
+        }
+    }
+
+    fn png_runtime(dir: &Path, outcome: ImageGenOutcome) -> ToolRuntime {
+        let sandbox = Sandbox::desktop(dir).unwrap();
+        ToolRuntime::new(DeviceProfile::Desktop, sandbox, Arc::new(UnavailableSearcher))
+            .unwrap()
+            .with_generator(Arc::new(FixedGenerator(outcome)))
+    }
+
+    fn generated() -> ImageGenOutcome {
+        ImageGenOutcome::Generated {
+            image: vec![0x89, b'P', b'N', b'G', 0, 1, 2, 3],
+            width: 512,
+            height: 384,
+            seed: 4242,
+            model: "test-model".into(),
+        }
+    }
+
+    #[test]
+    fn generate_image_writes_the_png_under_images_and_returns_only_the_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = png_runtime(tmp.path(), generated());
+        let out = rt
+            .execute(
+                tool::GENERATE_IMAGE,
+                &json!({"prompt": "a red fox, sitting", "width": 512, "height": 384}),
+                "m",
+                "t",
+                1_700_000_000_000,
+            )
+            .unwrap();
+
+        let path = out.content["path"].as_str().unwrap().to_string();
+        assert!(path.starts_with("images/"), "{path}");
+        assert!(path.ends_with(".png"), "{path}");
+        assert!(path.contains("a-red-fox-sitting"), "{path}");
+        assert_eq!(out.content["status"], "ok");
+        assert_eq!(out.content["seed"], 4242);
+        assert_eq!(out.content["model"], "test-model");
+
+        let on_disk = tmp.path().join(&path);
+        assert_eq!(std::fs::read(&on_disk).unwrap(), vec![0x89, b'P', b'N', b'G', 0, 1, 2, 3]);
+        // The bytes must never be echoed into the transcript.
+        assert!(out.content.get("image").is_none());
+        assert!(out.content.get("image_base64").is_none());
+    }
+
+    #[test]
+    fn an_unreachable_image_server_is_a_successful_unavailable_result() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = png_runtime(
+            tmp.path(),
+            ImageGenOutcome::Unavailable("image server at http://x is not reachable".into()),
+        );
+        let out = rt
+            .execute(tool::GENERATE_IMAGE, &json!({"prompt": "a cat"}), "m", "t", 0)
+            .unwrap();
+        assert_eq!(out.content["status"], "unavailable");
+        assert!(out.content["reason"].as_str().unwrap().contains("not reachable"));
+        assert!(!tmp.path().join("images").join("nope.png").exists());
+    }
+
+    #[test]
+    fn a_generation_failure_is_an_execution_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = png_runtime(tmp.path(), ImageGenOutcome::Error("server returned no images".into()));
+        let err = rt
+            .execute(tool::GENERATE_IMAGE, &json!({"prompt": "a cat"}), "m", "t", 0)
+            .unwrap_err();
+        assert_eq!(err.kind, ToolErrorKind::Execution);
+        // Matching `fetch_page`: a malformed response is not worth a retry, and
+        // the transient cases (unreachable, out of VRAM) arrive as `unavailable`.
+        assert!(!err.retryable);
+    }
+
+    #[test]
+    fn with_no_backend_configured_generate_image_reports_unavailable() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = runtime(tmp.path(), DeviceProfile::Desktop);
+        let out = rt
+            .execute(tool::GENERATE_IMAGE, &json!({"prompt": "a cat"}), "m", "t", 0)
+            .unwrap();
+        assert_eq!(out.content["status"], "unavailable");
+        assert!(out.content["reason"].as_str().unwrap().contains("no image server"));
+    }
+
+    #[test]
+    fn generate_image_defaults_are_sane_and_prompt_is_required() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = runtime(tmp.path(), DeviceProfile::Desktop);
+        let err = rt
+            .execute(tool::GENERATE_IMAGE, &json!({"prompt": "   "}), "m", "t", 0)
+            .unwrap_err();
+        assert_eq!(err.kind, ToolErrorKind::Validation);
+
+        // Schema bounds: an absurd resolution is refused before any request.
+        assert!(rt
+            .validate_call(tool::GENERATE_IMAGE, &json!({"prompt": "x", "width": 4096}))
+            .is_err());
+        assert!(rt
+            .validate_call(tool::GENERATE_IMAGE, &json!({"prompt": "x", "steps": 500}))
+            .is_err());
+        assert!(rt.validate_call(tool::GENERATE_IMAGE, &json!({"prompt": "x"})).is_ok());
+    }
+
+    #[test]
+    fn slug_produces_a_safe_short_handle() {
+        assert_eq!(slug("A Red Fox!! Sitting"), "a-red-fox-sitting");
+        assert_eq!(slug("日本語のプロンプト"), "image");
+        assert_eq!(slug("///"), "image");
+        assert!(slug(&"word ".repeat(40)).len() <= 32);
+        assert!(!slug("has spaces and -- dashes").contains(" "));
     }
 }

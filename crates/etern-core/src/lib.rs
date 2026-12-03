@@ -34,8 +34,9 @@ pub use text_tools::{
     strip as strip_text_tool, tool_result_text, TextToolCall, ETOOL_MARKER,
 };
 pub use tools::{
-    tool, desktop_tools, edge_tools, tools_for, validate, MemoryStore, PageFetchOutcome,
-    PageFetcher, Sandbox, SandboxViolation, ToolError, ToolErrorKind, ToolResult, ToolRuntime,
-    ToolSpec, UnavailableFetcher, UnavailableSearcher, WebSearchOutcome, WebSearcher, WebResult,
-    MEMORY_CAP_TOKENS,
+    is_edge_tool, tool, desktop_tools, edge_tools, tools_for, validate, ImageGenOutcome,
+    ImageGenerator, ImageRequest, MemoryStore, PageFetchOutcome, PageFetcher, Sandbox,
+    SandboxViolation, ToolError, ToolErrorKind, ToolResult, ToolRuntime, ToolSpec,
+    UnavailableFetcher, UnavailableImageGenerator, UnavailableSearcher, WebSearchOutcome,
+    WebSearcher, WebResult, MEMORY_CAP_TOKENS,
 };

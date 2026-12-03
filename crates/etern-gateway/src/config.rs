@@ -12,6 +12,11 @@ use std::time::Duration;
 /// owns `:8080` on this host.
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:8090";
 pub const DEFAULT_ENGINE: &str = "http://127.0.0.1:8080";
+/// Default image-server address. Defaulting it (rather than leaving it unset)
+/// means a local Stable Diffusion web UI works with no configuration, while a
+/// machine without one gets an accurate "image server ... is not reachable"
+/// from the tool instead of a silent misconfiguration.
+pub const DEFAULT_SD_URL: &str = "http://127.0.0.1:7860";
 /// A model swap on this host takes ~20 minutes (`engine_ready_s: 1230`), so a
 /// vanished port is treated as "loading" for at least this long.
 pub const DEFAULT_LOAD_GRACE_SECS: u64 = 1_500;
@@ -56,6 +61,10 @@ pub struct GatewayConfig {
     /// `None` (the default) makes every `web_search` return an explicit
     /// `no_network` result instead of a guess.
     pub searxng_url: Option<String>,
+    /// Base URL of the Stable Diffusion web UI backing `generate_image`.
+    /// `None` (the default) makes every generation return an explicit
+    /// `unavailable` result instead of a guess.
+    pub sd_url: Option<String>,
     /// Second listener serving the same API over TLS with the self-signed
     /// gateway cert. `None` (the default) disables TLS entirely; the plain
     /// listener keeps working for loopback dev either way.
@@ -78,6 +87,7 @@ impl Default for GatewayConfig {
             journal_dir: PathBuf::from(DEFAULT_JOURNAL_DIR),
             tool_root: PathBuf::from(DEFAULT_TOOL_ROOT),
             searxng_url: None,
+            sd_url: Some(DEFAULT_SD_URL.to_string()),
             tls_listen: None,
             tls_dir: None,
         }
@@ -111,6 +121,9 @@ impl GatewayConfig {
         }
         if let Some(v) = env("ETERN_SEARXNG") {
             cfg.searxng_url = Some(v.trim_end_matches('/').to_string());
+        }
+        if let Some(v) = env("ETERN_SD") {
+            cfg.set_sd_url(&v);
         }
         if let Some(v) = env("ETERN_TLS_LISTEN") {
             cfg.set_tls_listen(&v);
@@ -148,10 +161,21 @@ impl GatewayConfig {
             "journal-dir" => self.journal_dir = PathBuf::from(value),
             "tool-root" => self.tool_root = PathBuf::from(value),
             "searxng" => self.searxng_url = Some(value.trim_end_matches('/').to_string()),
+            "sd" => self.set_sd_url(value),
             "tls-listen" => self.set_tls_listen(value),
             "tls-dir" => self.tls_dir = Some(PathBuf::from(value)),
             _ => {}
         }
+    }
+
+    /// `--sd` accepts a URL or one of `off`/`none`/`""` to disable the tool's
+    /// backend entirely (the tool then reports "no image server configured").
+    fn set_sd_url(&mut self, value: &str) {
+        let trimmed = value.trim().trim_end_matches('/');
+        self.sd_url = match trimmed.to_ascii_lowercase().as_str() {
+            "" | "off" | "none" | "disabled" => None,
+            other => Some(other.to_string()),
+        };
     }
 
     /// A bare port (`8090`) or bare address (`lan`) is accepted and expanded.
