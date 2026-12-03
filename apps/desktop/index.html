@@ -27,12 +27,26 @@
         <section id="view-chat" class="view active">
           <div id="chat-log"></div>
           <form id="chat-form">
-            <textarea
-              id="chat-input"
-              rows="2"
-              placeholder="Message eternAI… (Enter to send, Shift+Enter for newline)"
-            ></textarea>
-            <button id="chat-send" type="submit">Send</button>
+            <div id="composer">
+              <div id="attach-strip" hidden></div>
+              <div id="composer-row">
+                <button
+                  id="chat-attach"
+                  type="button"
+                  title="Attach an image (the model sees it when it has vision)"
+                  aria-label="Attach an image"
+                >
+                  &#128206;
+                </button>
+                <input id="chat-file" type="file" accept="image/*" multiple hidden />
+                <textarea
+                  id="chat-input"
+                  rows="2"
+                  placeholder="Message eternAI… (Enter to send, Shift+Enter for newline)"
+                ></textarea>
+                <button id="chat-send" type="submit">Send</button>
+              </div>
+            </div>
           </form>
         </section>
 

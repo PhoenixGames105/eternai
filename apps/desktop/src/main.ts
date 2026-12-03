@@ -213,15 +213,187 @@ const chatLog = document.getElementById("chat-log")!;
 const chatForm = document.getElementById("chat-form") as HTMLFormElement;
 const chatInput = document.getElementById("chat-input") as HTMLTextAreaElement;
 const chatSend = document.getElementById("chat-send") as HTMLButtonElement;
+const chatAttach = document.getElementById("chat-attach") as HTMLButtonElement;
+const chatFile = document.getElementById("chat-file") as HTMLInputElement;
+const attachStrip = document.getElementById("attach-strip")!;
+
+/**
+ * A stored-image reference as it appears in a message, e.g.
+ * `[[images/20260101-090000-1a2b.png]]`.
+ *
+ * Kept in sync with `etern_core::images`; the brackets mean prose that merely
+ * mentions a path is never treated as an attachment.
+ */
+const IMAGE_REF = /\[\[(images\/[A-Za-z0-9./_+@~-]+)\]\]/g;
+
+/** Data URLs already fetched, so a redrawn transcript does not re-read every PNG. */
+const imageDataUrls = new Map<string, string>();
+/** Paths whose fetch failed; tried once per session, then shown as a note. */
+const imageFailures = new Set<string>();
+
+/**
+ * Fills `el` with `text`, replacing each image reference with the picture.
+ *
+ * The bytes come from the gateway through `image_fetch`, so this only works
+ * while it is reachable; a reference that cannot be served degrades to a
+ * caption naming the file, which is exactly what a model without vision sees.
+ */
+function renderMessageText(el: HTMLElement, text: string) {
+  IMAGE_REF.lastIndex = 0;
+  if (!IMAGE_REF.test(text)) {
+    el.textContent = text;
+    return;
+  }
+  el.replaceChildren();
+  IMAGE_REF.lastIndex = 0;
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = IMAGE_REF.exec(text)) !== null) {
+    const before = text.slice(last, match.index).trim();
+    if (before) el.appendChild(document.createTextNode(before));
+    el.appendChild(imageElement(match[1]));
+    last = match.index + match[0].length;
+  }
+  const after = text.slice(last).trim();
+  if (after) el.appendChild(document.createTextNode(after));
+}
+
+/** One picture inside a bubble, filled in asynchronously. */
+function imageElement(path: string): HTMLElement {
+  const wrap = document.createElement("span");
+  wrap.className = "msg-image";
+  const cached = imageDataUrls.get(path);
+  if (cached) {
+    wrap.appendChild(picture(cached, path));
+    return wrap;
+  }
+  if (imageFailures.has(path)) {
+    wrap.textContent = `[${path}]`;
+    return wrap;
+  }
+  wrap.textContent = "loading image…";
+  invoke<{ data_url: string }>("image_fetch", { conn, path })
+    .then((result) => {
+      imageDataUrls.set(path, result.data_url);
+      wrap.replaceChildren(picture(result.data_url, path));
+    })
+    .catch((err) => {
+      imageFailures.add(path);
+      wrap.textContent = `[${path}]`;
+      wrap.title = String(err);
+    });
+  return wrap;
+}
+
+function picture(dataUrl: string, path: string): HTMLImageElement {
+  const img = document.createElement("img");
+  img.src = dataUrl;
+  img.alt = path;
+  img.title = `${path}\nClick to enlarge`;
+  // Toggling a class is enough for a lightbox and needs no window creation,
+  // which a locked-down Tauri webview would refuse.
+  img.addEventListener("click", () => img.classList.toggle("zoomed"));
+  return img;
+}
 
 function addBubble(cls: string, text: string): HTMLElement {
   const div = document.createElement("div");
   div.className = `msg ${cls}`;
-  div.textContent = text;
+  if (cls === "msg-user" || cls === "msg-assistant") {
+    renderMessageText(div, text);
+  } else {
+    div.textContent = text;
+  }
   chatLog.appendChild(div);
   chatLog.scrollTop = chatLog.scrollHeight;
   return div;
 }
+
+// -- attachments ------------------------------------------------------------
+
+/** Images uploaded for the message being composed, newest last. */
+const attachments: string[] = [];
+const MAX_ATTACHMENTS = 4;
+
+function renderAttachments() {
+  attachStrip.hidden = attachments.length === 0;
+  attachStrip.replaceChildren();
+  for (const path of attachments) {
+    const item = document.createElement("span");
+    item.className = "attach-item";
+    const url = imageDataUrls.get(path);
+    if (url) item.appendChild(picture(url, path));
+    else item.textContent = path.split("/").pop() ?? path;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "attach-remove";
+    remove.textContent = "×";
+    remove.title = `Remove ${path}`;
+    remove.addEventListener("click", () => {
+      attachments.splice(attachments.indexOf(path), 1);
+      renderAttachments();
+    });
+    item.appendChild(remove);
+    attachStrip.appendChild(item);
+  }
+}
+
+function clearAttachments() {
+  attachments.length = 0;
+  renderAttachments();
+}
+
+/**
+ * Uploads picked files and queues their references.
+ *
+ * The upload happens now rather than at send time so a picture the gateway
+ * refuses (wrong type, too big) is reported while the user is still holding
+ * the file, not after they have written a message around it.
+ */
+async function attachFiles(files: FileList | File[]) {
+  for (const file of Array.from(files)) {
+    if (attachments.length >= MAX_ATTACHMENTS) {
+      addBubble("msg-notice", `Only the newest ${MAX_ATTACHMENTS} images are sent to the model.`);
+      break;
+    }
+    try {
+      const data = await readAsDataUrl(file);
+      const result = await invoke<{ path: string }>("image_upload", {
+        conn,
+        data,
+        name: file.name || null,
+      });
+      imageDataUrls.set(result.path, data);
+      attachments.push(result.path);
+    } catch (err) {
+      addBubble("msg-error", `${file.name}: ${String(err)}`);
+    }
+  }
+  renderAttachments();
+}
+
+function readAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error ?? "could not read the file");
+    reader.readAsDataURL(file);
+  });
+}
+
+chatAttach.addEventListener("click", () => chatFile.click());
+chatFile.addEventListener("change", () => {
+  if (chatFile.files?.length) void attachFiles(chatFile.files);
+  chatFile.value = "";
+});
+
+// Dropping a picture onto the chat is the same as attaching it.
+chatForm.addEventListener("dragover", (e) => e.preventDefault());
+chatForm.addEventListener("drop", (e) => {
+  e.preventDefault();
+  const files = e.dataTransfer?.files;
+  if (files?.length) void attachFiles(Array.from(files).filter((f) => f.type.startsWith("image/")));
+});
 
 let streaming = false;
 let sending = false;
@@ -247,6 +419,8 @@ interface ToolEvent {
   tool: string;
   ok: boolean;
   error?: string;
+  /** Stored path of a picture the tool produced, e.g. `images/…png`. */
+  image?: string;
 }
 
 // Human-readable label for a tool step, so the chat shows what happened rather
@@ -260,6 +434,9 @@ function stepLabel(ev: ToolEvent): string {
     remember: "saved a memory",
     recall: "searched memories",
     journal_read: "read the journal",
+    grep: "searched files",
+    fetch_page: "fetched a web page",
+    generate_image: "made an image",
   };
   const did = verb[ev.tool] ?? `used ${ev.tool}`;
   return ev.ok ? did : `${did} failed`;
@@ -308,7 +485,13 @@ async function sendChat(text: string) {
     listen<DeltaEvent>("chat://delta", (e) => {
       if (e.payload.id !== id) return;
       assistantText += e.payload.delta;
-      bubble.textContent = assistantText;
+      // Live prose normally has no references; only pay for the structured
+      // render once one appears, so token-by-token updates stay cheap.
+      if (assistantText.includes("[[images/")) {
+        renderMessageText(bubble, assistantText);
+      } else {
+        bubble.textContent = assistantText;
+      }
       // Tool chips may have landed under the reply; keep the prose last.
       if (chatLog.lastElementChild !== bubble) chatLog.appendChild(bubble);
       chatLog.scrollTop = chatLog.scrollHeight;
@@ -319,6 +502,12 @@ async function sendChat(text: string) {
       if (!e.payload.ok) {
         chip.classList.add("failed");
         chip.title = e.payload.error ?? "the tool reported a failure";
+      }
+      // A picture the model made is shown immediately, not only after the
+      // reply settles, so a long generation does not look like a stall.
+      if (e.payload.ok && e.payload.image) {
+        const holder = addBubble("msg-assistant", "");
+        holder.appendChild(imageElement(e.payload.image));
       }
     }),
     listen<DoneEvent>("chat://done", (e) => {
@@ -462,9 +651,16 @@ chatForm.addEventListener("submit", (e) => {
     return;
   }
   const text = chatInput.value.trim();
-  if (!text) return;
+  if (!text && attachments.length === 0) return;
   chatInput.value = "";
-  sendChat(text);
+  // References join the text rather than travelling beside it: the transcript,
+  // the sync protocol and the journal are plain text, so this is the one shape
+  // that survives all of them.
+  const message = [text, ...attachments.map((p) => `[[${p}]]`)]
+    .filter(Boolean)
+    .join("\n");
+  clearAttachments();
+  sendChat(message);
 });
 
 void refreshChatHistory();

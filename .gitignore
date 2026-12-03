@@ -40,3 +40,6 @@ release-staging/
 
 # Editor
 .vscode/
+
+# Runtime image store created by the gateway (sandbox root is the repo when run from here)
+/images/
