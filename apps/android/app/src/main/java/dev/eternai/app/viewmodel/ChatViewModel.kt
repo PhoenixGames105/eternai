@@ -11,6 +11,7 @@ import dev.eternai.app.data.RemoteThinking
 import dev.eternai.app.engine.Engine
 import dev.eternai.app.engine.Finish
 import dev.eternai.app.engine.GatewayEngine
+import dev.eternai.app.engine.ImageDiskCache
 import dev.eternai.app.engine.ImageRefs
 import dev.eternai.app.engine.ImportResult
 import dev.eternai.app.engine.LlamaEdgeEngine
@@ -63,6 +64,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val eternApp = app as EternApplication
     private val prefs = eternApp.prefs
     private val localContext = eternApp.context
+    private val imageDiskCache = ImageDiskCache(File(app.filesDir, "image-cache"))
 
     private val gatewayEngine: Engine = GatewayEngine(eternApp)
     private val llamaEngine: LlamaEdgeEngine = eternApp.legacyEdgeEngine
@@ -297,6 +299,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         images = it.images + (path to decodeBitmap(bytes)),
                     )
                 }
+                cacheImage(path, bytes)
             } catch (e: Exception) {
                 dropAttachment(id)
                 _ui.update { it.copy(notice = "Upload failed: ${e.message}") }
@@ -322,23 +325,52 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             .filter(ImageRefs::isReference)
             .distinct()
             .filterNot { _ui.value.images.containsKey(it) }
-        if (wanted.isEmpty() || !_ui.value.online) return
-        val device = prefs.device ?: return
+        if (wanted.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             for (path in wanted) {
-                val url = eternApp.gateway.fetchImage(device, path)
-                val bitmap = url?.let { decodeDataUrl(it) }
-                _ui.update { state ->
-                    // Bounded: a long transcript of pictures must not accumulate
-                    // bitmaps until the process is killed. Oldest entries go first.
-                    val kept = state.images.toMutableMap()
-                    if (kept.size >= IMAGE_CACHE_MAX) {
-                        val drop = kept.keys.take(kept.size - IMAGE_CACHE_MAX + 1).toList()
-                        drop.forEach(kept::remove)
-                    }
-                    state.copy(images = kept + (path to bitmap))
+                val diskBytes = try {
+                    imageDiskCache.read(path)
+                } catch (e: Exception) {
+                    android.util.Log.w("ChatViewModel", "could not read cached image $path", e)
+                    null
                 }
+                var bitmap = diskBytes?.let(::decodeBitmap)
+                if (bitmap == null && _ui.value.online) {
+                    val device = prefs.device
+                    val url = device?.let { eternApp.gateway.fetchImage(it, path) }
+                    val bytes = url?.let(::dataUrlBytes)
+                    if (bytes != null) {
+                        cacheImage(path, bytes)
+                        bitmap = decodeBitmap(bytes)
+                    } else {
+                        rememberImage(path, null)
+                    }
+                }
+                if (bitmap != null) rememberImage(path, bitmap)
             }
+        }
+    }
+
+    private fun cacheImage(path: String, bytes: ByteArray) {
+        try {
+            if (!imageDiskCache.write(path, bytes)) {
+                android.util.Log.w("ChatViewModel", "image was not eligible for disk cache: $path")
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("ChatViewModel", "could not persist cached image $path", e)
+        }
+    }
+
+    private fun rememberImage(path: String, bitmap: android.graphics.Bitmap?) {
+        _ui.update { state ->
+            // Bounded: a long transcript of pictures must not accumulate
+            // bitmaps until the process is killed. Oldest entries go first.
+            val kept = state.images.toMutableMap()
+            if (kept.size >= IMAGE_CACHE_MAX) {
+                val drop = kept.keys.take(kept.size - IMAGE_CACHE_MAX + 1).toList()
+                drop.forEach(kept::remove)
+            }
+            state.copy(images = kept + (path to bitmap))
         }
     }
 
@@ -353,13 +385,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         return uri.lastPathSegment ?: "photo.jpg"
     }
 
-    private fun decodeDataUrl(url: String): android.graphics.Bitmap? {
+    private fun dataUrlBytes(url: String): ByteArray? {
         val comma = url.indexOf(',')
         if (comma < 0) return null
-        val bytes = runCatching {
+        return runCatching {
             android.util.Base64.decode(url.substring(comma + 1), android.util.Base64.NO_WRAP)
         }.getOrNull() ?: return null
-        return decodeBitmap(bytes)
     }
 
     /**

@@ -99,6 +99,7 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Dp
+import kotlinx.coroutines.flow.first
 import androidx.compose.ui.unit.dp
 import android.widget.Toast
 import androidx.core.content.ContextCompat
@@ -601,6 +602,7 @@ private fun StickToBottom(
     keyboardHeight: Dp,
 ) {
     var following by remember { mutableStateOf(true) }
+    var initialPositioned by remember { mutableStateOf(false) }
     var lastCount by remember { mutableStateOf(bubbleCount) }
 
     // A bubble taller than the viewport can never report itself as fully
@@ -617,6 +619,20 @@ private fun StickToBottom(
     LaunchedEffect(bubbleCount) {
         if (bubbleCount > lastCount) following = true
         lastCount = bubbleCount
+    }
+
+    // History arrives asynchronously after the screen first composes. Wait for
+    // the lazy list to measure those rows, then start with the newest content in
+    // view instead of leaving the user at the beginning of a long transcript.
+    LaunchedEffect(bubbleCount) {
+        if (initialPositioned || bubbleCount == 0) return@LaunchedEffect
+        val totalItems = snapshotFlow { listState.layoutInfo.totalItemsCount }
+            .first { it >= bubbleCount }
+        if (totalItems > 0) {
+            listState.scrollToItem(totalItems - 1)
+            listState.scrollBy(100_000f)
+        }
+        initialPositioned = true
     }
 
     // Direction is sampled from the scroll position itself rather than from the
