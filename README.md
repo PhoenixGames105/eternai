@@ -23,7 +23,8 @@ crates/
                  sync protocol, sandboxed tool runtime (read/write/list/grep/
                  web_search/fetch_page/remember)
   etern-gateway  Desktop gateway: TLS server, engine proxy, pairing, sync,
-                 journal, tool execution, SearXNG-backed web search, page fetch
+                 journal, tool execution, SearXNG-backed web search, page
+                 fetch, image upload/store, Stable Diffusion image generation
   etern-ffi      UniFFI bindings that run the harness + edge tools on Android
 apps/
   desktop        Tauri (React/TS) desktop app: chat UI, tool loop, pairing QR
@@ -36,6 +37,10 @@ PLAN.md          The full design document (architecture, budgets, decisions)
 - Rust (stable) and Node.js (for the desktop frontend)
 - llama.cpp `llama-server` serving the desktop model on `http://localhost:8080`
 - (Optional) SearXNG for `web_search`, e.g. at `http://127.0.0.1:5678`
+- (Optional) A Stable Diffusion web UI (A1111-style `/sdapi/v1/txt2img`) for
+  `generate_image`, assumed at `http://127.0.0.1:7860` unless `--sd=` says otherwise
+- (Optional) Vision: if your `llama-server` was started with a multimodal
+  projector (`--mmproj`), attached images are sent to it as picture content
 - (Optional) Tailscale — the gateway auto-advertises its Tailscale IP so the
   phone can pair over the tailnet when off the home network
 - Android: JDK 17+, Android SDK, NDK (for the native llama.cpp build)

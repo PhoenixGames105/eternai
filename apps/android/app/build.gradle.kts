@@ -16,8 +16,8 @@ android {
         targetSdk = 35
         // 3: the thinking control for the desktop model landed after v0.1.1 was
         // first cut, and that APK was published briefly.
-        versionCode = 3
-        versionName = "0.1.1"
+        versionCode = 4
+        versionName = "0.1.2"
 
         // Only arm64 for now: llama.cpp's Vulkan backend (M7b) targets arm64-v8a.
         ndk {
