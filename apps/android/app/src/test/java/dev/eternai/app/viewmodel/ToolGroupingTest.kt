@@ -166,6 +166,43 @@ class ToolGroupingTest {
     }
 
     @Test
+    fun `generated image paths are extracted from successful tool results`() {
+        val path = "images/20261202-231900-cat.png"
+        val payload = """{"status":"ok","path":"$path","width":512}"""
+
+        assertEquals(path, generatedImagePath("generate_image", true, payload))
+        assertEquals(null, generatedImagePath("generate_image", false, payload))
+        assertEquals(null, generatedImagePath("read_file", true, payload))
+        assertEquals(
+            null,
+            generatedImagePath("generate_image", true, """{"status":"unavailable","path":"$path"}"""),
+        )
+        assertEquals(
+            null,
+            generatedImagePath("generate_image", true, """{"status":"ok","path":"images/../secret.png"}"""),
+        )
+    }
+
+    @Test
+    fun `generated image path survives stored turn projection`() {
+        val path = "images/20261202-231900-cat.png"
+        val turn = ConversationTurn(
+            "t-image",
+            listOf(
+                msg("user", "make a picture"),
+                ok("generate_image", """{"status":"ok","path":"$path"}"""),
+            ),
+        )
+
+        val imagePath = projectBubbles(listOf(turn))
+            .first { it.role == ROLE_TOOLS }
+            .steps.single()
+            .imagePath
+
+        assertEquals(path, imagePath)
+    }
+
+    @Test
     fun `a long payload is truncated`() {
         val detail = toolDetail("""{"path":"${"x".repeat(400)}"}""")
 

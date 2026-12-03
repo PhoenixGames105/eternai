@@ -442,6 +442,24 @@ function stepLabel(ev: ToolEvent): string {
   return ev.ok ? did : `${did} failed`;
 }
 
+function generatedImagePath(message: ChatMessage): string | null {
+  if (message.role !== "tool" || message.name !== "generate_image") return null;
+  try {
+    const result = JSON.parse(message.content) as { status?: unknown; path?: unknown };
+    if (
+      result.status === "ok" &&
+      typeof result.path === "string" &&
+      /^images\/[A-Za-z0-9._+@~-]+$/.test(result.path) &&
+      !result.path.includes("..")
+    ) {
+      return result.path;
+    }
+  } catch {
+    // Not every tool result is JSON; only generated image results are rendered.
+  }
+  return null;
+}
+
 /**
  * The send control doubles as the stop control while a turn is running.
  *
@@ -613,6 +631,11 @@ function renderStoredTurns(turns: StoredTurn[]) {
       if (!ok) {
         chip.classList.add("failed");
         chip.title = message.content;
+      }
+      const image = generatedImagePath(message);
+      if (ok && image) {
+        const holder = addBubble("msg-assistant", "");
+        holder.appendChild(imageElement(image));
       }
     }
   }

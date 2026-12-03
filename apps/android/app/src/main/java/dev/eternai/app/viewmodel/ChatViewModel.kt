@@ -182,6 +182,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val label: String,
         val detail: String,
         val failed: Boolean,
+        val imagePath: String? = null,
     )
 
     /** One GGUF the user has copied into the app's model directory. */
@@ -316,8 +317,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
      * transcript scrolled past dozens of times must not re-request a deleted file
      * every pass.
      */
-    fun loadImages(texts: List<String>) {
-        val wanted = texts.flatMap { ImageRefs.refs(it) }.distinct()
+    fun loadImages(texts: List<String>, extraPaths: List<String> = emptyList()) {
+        val wanted = (texts.flatMap { ImageRefs.refs(it) } + extraPaths)
+            .filter(ImageRefs::isReference)
+            .distinct()
             .filterNot { _ui.value.images.containsKey(it) }
         if (wanted.isEmpty() || !_ui.value.online) return
         val device = prefs.device ?: return
@@ -1006,6 +1009,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             label = toolLabel(result.name, result.ok),
             detail = toolDetail(result.payload),
             failed = !result.ok,
+            imagePath = generatedImagePath(result.name, result.ok, result.payload),
         )
         _ui.update { state ->
             state.copy(bubbles = appendToolStep(state.bubbles, turnId, step))
@@ -1219,6 +1223,7 @@ internal fun projectBubbles(turns: List<ConversationTurn>): List<ChatViewModel.B
                         label = toolLabel(message.name ?: "tool", !failed),
                         detail = toolDetail(message.content),
                         failed = failed,
+                        imagePath = generatedImagePath(message.name ?: "tool", !failed, message.content),
                     )
                 }
             }
@@ -1329,4 +1334,13 @@ internal fun toolLabel(name: String, ok: Boolean): String {
         else -> "used $name"
     }
     return if (ok) action else "$action failed"
+}
+
+/** Successful `generate_image` results carry a stored sandbox path for display. */
+internal fun generatedImagePath(name: String, ok: Boolean, payload: String): String? {
+    if (!ok || name != "generate_image") return null
+    val result = runCatching { org.json.JSONObject(payload) }.getOrNull() ?: return null
+    if (result.optString("status") != "ok") return null
+    return result.optString("path")
+        .takeIf { it != "null" && ImageRefs.isReference(it) }
 }

@@ -240,7 +240,10 @@ fun ChatScreen(vm: ChatViewModel) {
             // stores references, so a bubble needs its bytes fetched once and
             // then shows them from the cache.
             LaunchedEffect(bubbles) {
-                vm.loadImages(bubbles.map { it.text })
+                vm.loadImages(
+                    texts = bubbles.map { it.text },
+                    extraPaths = bubbles.flatMap { bubble -> bubble.steps.mapNotNull { it.imagePath } },
+                )
             }
             // The turn's tool group is seeded before the first token so the list never
             // grows mid-turn, which means the bubble that actually grows is the reply
@@ -1019,7 +1022,12 @@ private fun toolGroupText(steps: List<ChatViewModel.ToolStep>): String =
  * feedback a streaming turn needs.
  */
 @Composable
-private fun ToolGroupCard(bubble: ChatViewModel.Bubble, onLongPress: () -> Unit) {
+private fun ToolGroupCard(
+    bubble: ChatViewModel.Bubble,
+    images: Map<String, android.graphics.Bitmap?>,
+    onZoom: (String) -> Unit,
+    onLongPress: () -> Unit,
+) {
     var expanded by rememberSaveable(bubble.id) { mutableStateOf(false) }
     val count = bubble.steps.size
     val failed = bubble.steps.count { it.failed }
@@ -1092,6 +1100,9 @@ private fun ToolGroupCard(bubble: ChatViewModel.Bubble, onLongPress: () -> Unit)
                     }
                 }
             }
+            bubble.steps.mapNotNull { it.imagePath }.distinct().forEach { path ->
+                MessageImage(path, images[path], onZoom = { onZoom(path) })
+            }
         }
     }
 }
@@ -1134,7 +1145,12 @@ private fun BubbleRow(
         // was, rather than at the far edge of the row.
         Box {
             if (bubble.role == "tools") {
-                ToolGroupCard(bubble, onLongPress = { if (deletable) menuOpen = true })
+                ToolGroupCard(
+                    bubble = bubble,
+                    images = images,
+                    onZoom = { zoomed = it },
+                    onLongPress = { if (deletable) menuOpen = true },
+                )
             } else {
                 Card(
                     shape = RoundedCornerShape(14.dp),

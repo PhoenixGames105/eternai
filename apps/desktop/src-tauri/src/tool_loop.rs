@@ -899,7 +899,7 @@ impl Executed {
 
     /// The picture this call produced, if any.
     ///
-    /// `generate_image` answers `{"status":"generated","path":"images/…"}` on
+    /// `generate_image` answers `{"status":"ok","path":"images/…"}` on
     /// success and `{"status":"unavailable",…}` when the image server refused;
     /// only the first has something to display.
     fn generated_image(&self) -> Option<String> {
@@ -907,7 +907,7 @@ impl Executed {
             return None;
         }
         let value = serde_json::from_str::<Value>(&self.payload).ok()?;
-        if value.get("status").and_then(Value::as_str) != Some("generated") {
+        if value.get("status").and_then(Value::as_str) != Some("ok") {
             return None;
         }
         value
@@ -1039,6 +1039,35 @@ mod tests {
 
     fn delta(json: &str) -> Value {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn generated_image_event_uses_gateway_success_payload() {
+        let result = Executed {
+            id: "call_1".into(),
+            name: etern_core::tool::GENERATE_IMAGE.into(),
+            ok: true,
+            retryable: false,
+            payload: r#"{"status":"ok","path":"images/20261202-231900-cat.png"}"#.into(),
+        };
+
+        assert_eq!(
+            result.step().image.as_deref(),
+            Some("images/20261202-231900-cat.png"),
+        );
+    }
+
+    #[test]
+    fn unavailable_image_result_does_not_emit_an_image() {
+        let result = Executed {
+            id: "call_1".into(),
+            name: etern_core::tool::GENERATE_IMAGE.into(),
+            ok: true,
+            retryable: false,
+            payload: r#"{"status":"unavailable","reason":"not reachable"}"#.into(),
+        };
+
+        assert_eq!(result.step().image, None);
     }
 
     #[test]

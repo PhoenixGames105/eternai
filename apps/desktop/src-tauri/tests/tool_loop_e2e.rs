@@ -372,7 +372,7 @@ fn execute_response(body: &str) -> Value {
                         "status": "unavailable", "reason": "image server is not reachable"}})
                 }
                 "generate_image" => json!({"id": id, "name": name, "ok": true, "content": {
-                    "status": "generated", "path": STORED_IMAGE, "bytes": 1234}}),
+                    "status": "ok", "path": STORED_IMAGE, "bytes": 1234}}),
                 other => json!({"id": id, "name": other, "ok": false, "retryable": false,
                     "error": {"kind": "unknown_tool", "message": "no such tool", "retryable": false}}),
             }
