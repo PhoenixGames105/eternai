@@ -43,7 +43,7 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/etern/images",
             post(handle_upload).layer(axum::extract::DefaultBodyLimit::max(MAX_IMAGE_BODY_BYTES)),
         )
-        .route("/etern/images/*path", get(handle_fetch))
+        .route("/etern/images/{*path}", get(handle_fetch))
 }
 
 fn error(status: StatusCode, message: impl std::fmt::Display) -> Response {
@@ -128,7 +128,12 @@ async fn handle_upload(
     }
 
     let relative = format!("{IMAGE_DIR}/{name}");
-    tracing::info!(path = %relative, bytes = bytes.len(), "image stored");
+    tracing::info!(
+        path = %relative,
+        bytes = bytes.len(),
+        original = req.name.as_deref().unwrap_or("-"),
+        "image stored"
+    );
     (
         StatusCode::CREATED,
         Json(json!({

@@ -25,6 +25,8 @@ futures-util = "0.3"
 tokio = { version = "1", features = ["time"] }
 # QR rendering only (no image crate); we emit SVG from the module grid.
 qrcode = { version = "0.14", default-features = false }
+# Inlining a stored image into a multimodal request as a `data:` URL.
+base64 = "0.22"
 
 [dev-dependencies]
 # The end-to-end loop test drives a mock gateway over a real socket.

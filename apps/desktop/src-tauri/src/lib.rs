@@ -353,6 +353,76 @@ fn qr_svg(data: &str, module_px: u32) -> Result<String, String> {
     ))
 }
 
+// -- images -----------------------------------------------------------------
+
+/// Fetches a stored image as a `data:` URL for the webview.
+///
+/// The page never talks to the gateway itself — that is what keeps the bearer
+/// token out of JS reach — so pictures are relayed here like everything else.
+/// The CSP already allows `img-src 'self' data:`.
+#[tauri::command]
+async fn image_fetch(conn: Conn, path: String) -> Result<Value, String> {
+    if !etern_core::is_image_reference(&path) {
+        return Err("not a stored image path".into());
+    }
+    // `is_image_reference` already restricts the path to URL-safe characters,
+    // so no percent-encoding is needed and `images/` stays a real segment.
+    let url = format!("/etern/images/{path}");
+    let resp = conn
+        .request(reqwest::Method::GET, &url)
+        .send()
+        .await
+        .map_err(|e| format!("gateway unreachable: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("gateway returned {status} for {path}"));
+    }
+    let mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("could not read image: {e}"))?;
+    let encoded =
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes.as_ref());
+    Ok(json!({
+        "data_url": format!("data:{mime};base64,{encoded}"),
+        "bytes": bytes.len(),
+    }))
+}
+
+/// Uploads a picture the user attached and returns its `images/…` reference.
+///
+/// The frontend puts that reference in the message text; the shell expands it
+/// into a multimodal request only when the engine reports vision support.
+#[tauri::command]
+async fn image_upload(conn: Conn, data: String, name: Option<String>) -> Result<Value, String> {
+    let body = json!({ "data": data, "name": name });
+    let resp = conn
+        .request(reqwest::Method::POST, "/etern/images")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("gateway unreachable: {e}"))?;
+    let status = resp.status();
+    let value: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("bad image response: {e}"))?;
+    if !status.is_success() {
+        let message = value
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("gateway rejected the image");
+        return Err(format!("{status}: {message}"));
+    }
+    Ok(value)
+}
+
 // -- streaming chat ---------------------------------------------------------
 
 /// In-flight turns, so `chat_cancel` can stop one by its id.
@@ -558,6 +628,8 @@ pub fn run() {
             chat_history,
             chat_send,
             chat_cancel,
+            image_fetch,
+            image_upload,
             history_clear,
             pair_create,
             devices_list,

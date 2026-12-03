@@ -147,8 +147,19 @@ fn server_reason(status: reqwest::StatusCode, body: &str) -> String {
         .find_map(|k| parsed.get(*k).and_then(serde_json::Value::as_str))
         .unwrap_or(body);
 
-    let lower = field.to_lowercase();
-    if lower.contains("out of memory") || lower.contains("cuda oom") || lower.contains("oom") {
+    // The cause arrives in several shapes depending on where it was raised:
+    // "CUDA out of memory", `torch.cuda.OutOfMemoryError`, "allocating 20 MiB".
+    // Comparing a space-stripped lowercase form catches all of them.
+    let flat: String = field
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if flat.contains("outofmemory")
+        || flat.contains("cudaoom")
+        || flat.contains("cannotallocatememory")
+        || flat.contains("failedtoallocatememory")
+    {
         return format!(
             "the image server ran out of GPU memory (the chat model is likely holding most of \
              it). Ask the user to free VRAM or generate at a smaller size. Server said: {}",
@@ -178,6 +189,17 @@ mod tests {
         let reason = server_reason(reqwest::StatusCode::INTERNAL_SERVER_ERROR, body);
         assert!(reason.contains("out of GPU memory"), "{reason}");
         assert!(reason.contains("CUDA out of memory"), "{reason}");
+    }
+
+    #[test]
+    fn an_exception_class_name_alone_is_recognised_as_oom() {
+        // What A1111 actually returns when the LLM has the GPU full: the body
+        // carries the exception type, not a sentence.
+        let reason = server_reason(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"success":false,"error":"OutOfMemoryError"}"#,
+        );
+        assert!(reason.contains("out of GPU memory"), "{reason}");
     }
 
     #[test]

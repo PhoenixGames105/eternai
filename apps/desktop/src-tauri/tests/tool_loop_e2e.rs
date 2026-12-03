@@ -61,6 +61,17 @@ impl Recorder {
             })
             .collect()
     }
+
+    /// Pictures the tool steps reported, so a test can assert the UI was told.
+    fn tool_images(&self) -> Vec<Option<String>> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == "chat://tool")
+            .map(|(_, p)| p.get("image").and_then(Value::as_str).map(str::to_owned))
+            .collect()
+    }
 }
 
 /// What the mock engine answers each time it is asked to generate.
@@ -76,7 +87,13 @@ enum Script {
     PlainProse,
     /// Prose that trickles forever, so a stop can interrupt it mid-stream.
     SlowProse,
+    /// Asks for a picture, then describes it.
+    GenerateImage,
 }
+
+/// Name of the picture the mock gateway serves, and its bytes.
+const STORED_IMAGE: &str = "images/mock.png";
+const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
 
 /// A stand-in for the gateway: real socket, real SSE, no model.
 struct MockGateway {
@@ -87,6 +104,16 @@ struct MockGateway {
 
 impl MockGateway {
     fn start(script: Script, supports_tools: bool, tools_available: bool) -> Self {
+        Self::with_vision(script, supports_tools, tools_available, false)
+    }
+
+    /// Same, but advertising a vision-capable engine and serving `images/`.
+    fn with_vision(
+        script: Script,
+        supports_tools: bool,
+        tools_available: bool,
+        vision: bool,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let generations = Arc::new(AtomicUsize::new(0));
@@ -105,6 +132,7 @@ impl MockGateway {
                             script,
                             supports_tools,
                             tools_available,
+                            vision,
                             &gen,
                             &body_tx,
                         );
@@ -143,6 +171,7 @@ fn serve(
     script: Script,
     supports_tools: bool,
     tools_available: bool,
+    vision: bool,
     generations: &AtomicUsize,
     bodies: &Mutex<Vec<String>>,
 ) -> std::io::Result<()> {
@@ -184,8 +213,22 @@ fn serve(
         return write_json(
             &mut stream,
             "200 OK",
-            &json!({"status": "ok", "supports_tools": supports_tools}),
+            &json!({"status": "ok", "supports_tools": supports_tools, "supports_vision": vision}),
         );
+    }
+    // A stored picture, served as raw bytes exactly like the real endpoint.
+    // Only `images/deleted.png` is missing, so the "gone missing" case stays
+    // reachable while every other reference resolves.
+    if let Some(rest) = path.strip_prefix("/etern/images/") {
+        if rest != "images/deleted.png" {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                PNG.len()
+            )?;
+            return stream.write_all(PNG);
+        }
+        return write_json(&mut stream, "404 Not Found", &json!({"error": "no such image"}));
     }
     if path.starts_with("/etern/tools?") {
         if !tools_available {
@@ -210,9 +253,9 @@ fn serve(
         return write_json(&mut stream, "200 OK", &execute_response(&body));
     }
     if path == "/v1/chat/completions" {
-        bodies.lock().unwrap().push(body);
+        bodies.lock().unwrap().push(body.clone());
         let turn = generations.fetch_add(1, Ordering::SeqCst);
-        return sse(stream, script, turn);
+        return sse(stream, script, turn, &body);
     }
     write_json(&mut stream, "404 Not Found", &json!({"error": "unknown path"}))
 }
@@ -228,7 +271,12 @@ fn write_json(stream: &mut TcpStream, status: &str, body: &Value) -> std::io::Re
 
 /// Streams a generation as SSE. Fragments are deliberately split mid-token so
 /// reassembly is exercised, not just parsing.
-fn sse(mut stream: TcpStream, script: Script, turn: usize) -> std::io::Result<()> {
+fn sse(
+    mut stream: TcpStream,
+    script: Script,
+    turn: usize,
+    request: &str,
+) -> std::io::Result<()> {
     let chunks: Vec<String> = match (script, turn) {
         (Script::Native, 0) => vec![
             chunk(&json!({"choices":[{"delta":{"role":"assistant","content":""}}]})),
@@ -251,6 +299,21 @@ fn sse(mut stream: TcpStream, script: Script, turn: usize) -> std::io::Result<()
         (Script::PlainProse, _) => vec![chunk(&json!({"choices":[{"delta":{"content":
             "Braces { like this } are not tool calls."}}]}))],
         (Script::SlowProse, _) => vec![],
+        (Script::GenerateImage, 0) => {
+            // The prompt the model "draws" is taken from what the user asked
+            // for, so a test can reach both the generated and the unavailable
+            // branch of the tool.
+            let prompt = if request.contains("broken") {
+                "a broken cube"
+            } else {
+                "a red cube"
+            };
+            vec![chunk(&json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"id":"call_img","function":{"name":"generate_image",
+                    "arguments": format!("{{\"prompt\":\"{prompt}\"}}")}}]}}]}))]
+        }
+        (Script::GenerateImage, _) => vec![chunk(&json!({"choices":[{"delta":{"content":
+            "A red cube on a white table."}}]}))],
         _ => vec![chunk(&json!({"choices":[{"delta":{"content":"Your note says hello."}}]}))],
     };
 
@@ -297,9 +360,19 @@ fn execute_response(body: &str) -> Value {
         .map(|call| {
             let name = call["name"].as_str().unwrap_or_default();
             let id = call["id"].clone();
+            // The loop forwards `arguments` as a parsed object, not a string.
+            let args: Value = call["arguments"].clone();
             match name {
                 "remember" => json!({"id": id, "name": name, "ok": true, "content": {"saved": true}}),
                 "read_file" => json!({"id": id, "name": name, "ok": true, "content": "hello from the tool"}),
+                // The image server is only "up" for a prompt that does not ask
+                // for a broken one, so both outcomes are reachable.
+                "generate_image" if args["prompt"].as_str().unwrap_or("").contains("broken") => {
+                    json!({"id": id, "name": name, "ok": true, "content": {
+                        "status": "unavailable", "reason": "image server is not reachable"}})
+                }
+                "generate_image" => json!({"id": id, "name": name, "ok": true, "content": {
+                    "status": "generated", "path": STORED_IMAGE, "bytes": 1234}}),
                 other => json!({"id": id, "name": other, "ok": false, "retryable": false,
                     "error": {"kind": "unknown_tool", "message": "no such tool", "retryable": false}}),
             }
@@ -550,4 +623,188 @@ async fn a_gateway_without_tools_stays_a_plain_chat() {
         messages[1]["content"],
         "Braces { like this } are not tool calls."
     );
+}
+
+// -- images -----------------------------------------------------------------
+
+#[tokio::test]
+async fn an_attached_image_becomes_a_multimodal_request_when_the_engine_can_see() {
+    let gateway = MockGateway::with_vision(Script::PlainProse, true, true, true);
+    let recorder = Recorder::default();
+
+    let outcome = tool_loop::run(
+        &recorder,
+        &gateway.conn(),
+        vec![ChatMessage::text(
+            "user",
+            "what colour is this [[images/mock.png]]?",
+        )],
+        &json!({}),
+        "turn-img-1",
+        "",
+        &CancelFlag::default(),
+    )
+    .await
+    .expect("turn completes");
+
+    let sent = gateway.prompts();
+    let content = sent[0]["messages"].as_array().unwrap().last().unwrap()["content"].clone();
+    let parts = content
+        .as_array()
+        .unwrap_or_else(|| panic!("expected a multimodal array, got {content}"));
+    assert_eq!(parts[0]["type"], "text");
+    assert_eq!(parts[0]["text"], "what colour is this ?");
+    assert_eq!(parts[1]["type"], "image_url");
+    assert_eq!(
+        parts[1]["image_url"]["url"],
+        format!("data:image/png;base64,{}", base64_of_png())
+    );
+
+    // The transcript stays text-only: the reference, never the bytes.
+    assert_eq!(outcome.exchange.len(), 2);
+    assert!(outcome.exchange[0]
+        .content
+        .contains("[[images/mock.png]]"));
+    assert!(!outcome.exchange[0].content.contains("base64"));
+}
+
+#[tokio::test]
+async fn a_reference_is_left_as_text_when_the_engine_cannot_see() {
+    let gateway = MockGateway::start(Script::PlainProse, true, true);
+    let recorder = Recorder::default();
+
+    tool_loop::run(
+        &recorder,
+        &gateway.conn(),
+        vec![ChatMessage::text("user", "look [[images/mock.png]]")],
+        &json!({}),
+        "turn-img-2",
+        "",
+        &CancelFlag::default(),
+    )
+    .await
+    .expect("turn completes");
+
+    let sent = gateway.prompts();
+    let last = sent[0]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["content"], "look [[images/mock.png]]");
+}
+
+#[tokio::test]
+async fn a_reference_the_gateway_cannot_serve_does_not_break_the_turn() {
+    let gateway = MockGateway::with_vision(Script::PlainProse, true, true, true);
+    let recorder = Recorder::default();
+
+    let outcome = tool_loop::run(
+        &recorder,
+        &gateway.conn(),
+        vec![ChatMessage::text("user", "gone [[images/deleted.png]]")],
+        &json!({}),
+        "turn-img-3",
+        "",
+        &CancelFlag::default(),
+    )
+    .await
+    .expect("a missing picture must not fail the request");
+
+    let sent = gateway.prompts();
+    let last = sent[0]["messages"].as_array().unwrap().last().unwrap();
+    // Reduced to prose rather than sent as a broken array.
+    assert_eq!(last["content"], "gone");
+    assert_eq!(outcome.reply, "Braces { like this } are not tool calls.");
+}
+
+#[tokio::test]
+async fn only_the_newest_pictures_are_re_sent() {
+    let gateway = MockGateway::with_vision(Script::PlainProse, true, true, true);
+    let recorder = Recorder::default();
+    let limit = tool_loop::MAX_IMAGES_IN_REQUEST;
+
+    let mut messages: Vec<ChatMessage> = (0..limit + 2)
+        .map(|i| ChatMessage::text("user", format!("picture {i} [[images/{i}.png]]")))
+        .collect();
+    messages.push(ChatMessage::text("user", "and this one? [[images/mock.png]]"));
+
+    tool_loop::run(
+        &recorder,
+        &gateway.conn(),
+        messages,
+        &json!({}),
+        "turn-img-4",
+        "",
+        &CancelFlag::default(),
+    )
+    .await
+    .expect("turn completes");
+
+    let sent = gateway.prompts();
+    let list = sent[0]["messages"].as_array().unwrap();
+    // The oldest attachments are prose again; the newest are still pictures.
+    let first = &list[list.len() - (limit + 3)];
+    assert_eq!(first["content"], "picture 0 [[images/0.png]]".replace(" [[images/0.png]]", ""));
+    let newest = list.last().unwrap();
+    assert!(newest["content"].is_array(), "the newest attachment is sent as a picture");
+    // Exactly `limit` messages still carry an image part.
+    let with_images = list
+        .iter()
+        .filter(|m| m["content"].is_array())
+        .count();
+    assert_eq!(with_images, limit);
+}
+
+#[tokio::test]
+async fn a_generated_image_is_reported_to_the_ui_and_stays_a_path_in_the_transcript() {
+    let gateway = MockGateway::with_vision(Script::GenerateImage, true, true, true);
+    let recorder = Recorder::default();
+
+    let outcome = tool_loop::run(
+        &recorder,
+        &gateway.conn(),
+        vec![ChatMessage::text("user", "draw me a cube")],
+        &json!({}),
+        "turn-img-5",
+        "",
+        &CancelFlag::default(),
+    )
+    .await
+    .expect("turn completes");
+
+    assert_eq!(recorder.tools(), vec![("generate_image".to_string(), true)]);
+    assert_eq!(recorder.tool_images(), vec![Some(STORED_IMAGE.to_string())]);
+
+    // The transcript holds the path only — no bytes, ever.
+    let json = serde_json::to_string(&outcome.exchange).unwrap();
+    assert!(json.contains(STORED_IMAGE), "{json}");
+    assert!(!json.contains("base64"), "image bytes must not enter the transcript");
+}
+
+#[tokio::test]
+async fn an_unavailable_image_server_reports_no_picture() {
+    let gateway = MockGateway::with_vision(Script::GenerateImage, true, true, true);
+    let recorder = Recorder::default();
+
+    // The mock refuses a prompt containing "broken"; drive it directly through
+    // the same path the loop uses by asking for one.
+    let outcome = tool_loop::run(
+        &recorder,
+        &gateway.conn(),
+        vec![ChatMessage::text("user", "draw a broken cube")],
+        &json!({}),
+        "turn-img-6",
+        "",
+        &CancelFlag::default(),
+    )
+    .await
+    .expect("turn completes");
+
+    assert_eq!(recorder.tools(), vec![("generate_image".to_string(), true)]);
+    // `status: unavailable` is a success with no picture to show.
+    assert_eq!(recorder.tool_images(), vec![None]);
+    assert!(!outcome.reply.is_empty());
+}
+
+/// The mock's PNG, base64-encoded the way the shell must encode it.
+fn base64_of_png() -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(PNG)
 }

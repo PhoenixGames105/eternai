@@ -8,6 +8,7 @@
 pub mod budget;
 pub mod domain;
 pub mod error;
+pub mod images;
 pub mod journal;
 pub mod store;
 pub mod sync;
@@ -20,6 +21,11 @@ pub use budget::{
 };
 pub use domain::{EngineKind, Message, Role, Turn, TurnId, TurnKind};
 pub use error::{CoreError, CoreResult};
+pub use images::{
+    expand as expand_image_refs, is_reference as is_image_reference, refs as image_refs,
+    remove_refs as remove_image_refs, stale_refs as stale_image_refs, strip as strip_image_refs,
+    ImageSource, IMAGE_DIR as IMAGE_REF_DIR,
+};
 pub use journal::{
     day_bounds, day_of, DailyOutcome, ExtractiveSummarizer, Journal, Summarizer,
     DAY_BOUNDARY_HOUR,

@@ -15,7 +15,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::Emitter;
 
-const DESKTOP_FILE_CONTEXT: &str = "File tools use the gateway sandbox root (`.`), not the host or repository root. Paths must be relative to it; the only permitted desktop directories are `Journal/`, `memory/`, and `inbox/`. Use those paths directly; no discovery is needed unless the user asks to inspect the available files. Never pass absolute paths. `list_dir` with an empty path lists the permitted root.";
+const DESKTOP_FILE_CONTEXT: &str = "File tools use the gateway sandbox root (`.`), not the host or repository root. Paths must be relative to it; the only permitted desktop directories are `Journal/`, `memory/`, `inbox/`, and `images/`. Use those paths directly; no discovery is needed unless the user asks to inspect the available files. Never pass absolute paths. `list_dir` with an empty path lists the permitted root. `images/` holds pictures: the user's attachments and anything `generate_image` made. It is binary — never read or grep it; reference a picture by writing `[[images/<file>]]` in a message.";
+
+/// How many of the most recent attachments are still sent as pictures.
+///
+/// A single image costs over a thousand vision tokens, so re-sending every
+/// picture in a long conversation would crowd out the text. Older attachments
+/// remain in the transcript as `[[images/…]]` text, which is exactly what the
+/// edge model sees, so both tiers agree on what is in context.
+pub const MAX_IMAGES_IN_REQUEST: usize = 4;
+
+/// Ceiling on one inlined picture, on the raw bytes.
+///
+/// Beyond this the base64 payload is large enough that a vision engine is
+/// likely to refuse the request outright, which would lose the whole turn
+/// rather than just the image.
+pub const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 use crate::{ChatMessage, Conn};
 
@@ -95,6 +110,11 @@ pub struct Step {
     pub name: String,
     pub ok: bool,
     pub error: Option<String>,
+    /// Sandbox path of a picture this tool produced, so the UI can show it.
+    ///
+    /// Only `generate_image` sets it. The transcript keeps the path, never the
+    /// bytes, so this is the same reference the model was given.
+    pub image: Option<String>,
 }
 
 impl Step {
@@ -102,6 +122,9 @@ impl Step {
         let mut v = json!({ "id": id, "tool": self.name, "ok": self.ok });
         if let Some(e) = &self.error {
             v["error"] = json!(e);
+        }
+        if let Some(path) = &self.image {
+            v["image"] = json!(path);
         }
         v
     }
@@ -348,9 +371,10 @@ pub async fn run<S: Sink + ?Sized>(
         Value::Array(Vec::new())
     });
 
+    let (native_tools, vision) = engine_caps(conn).await;
     let mode = match specs.as_array() {
         Some(list) if !list.is_empty() => {
-            if supports_tools(conn).await {
+            if native_tools {
                 ToolMode::Native
             } else {
                 ToolMode::Text
@@ -368,6 +392,7 @@ pub async fn run<S: Sink + ?Sized>(
     let prompt_len = messages.len();
 
     let mut steps: Vec<Step> = Vec::new();
+    let mut image_cache: ImageCache = ImageCache::new();
 
     for _round in 1..=MAX_ROUNDS {
         // A stop pressed while the previous round's tools ran ends the turn
@@ -376,8 +401,9 @@ pub async fn run<S: Sink + ?Sized>(
             return Ok(stopped(prompt, messages, prompt_len, String::new()));
         }
 
+        let wire = wire_messages(conn, &messages, vision, &mut image_cache).await;
         let (text, native_calls, halted) =
-            generate(sink, conn, &messages, options, id, mode, &specs, cancel).await?;
+            generate(sink, conn, &wire, options, id, mode, &specs, cancel).await?;
 
         let calls: Vec<ToolCall> = match mode {
             ToolMode::Native => native_calls,
@@ -536,7 +562,7 @@ fn stopped(
 async fn generate<S: Sink + ?Sized>(
     sink: &S,
     conn: &Conn,
-    messages: &[ChatMessage],
+    messages: &[Value],
     options: &Value,
     id: &str,
     mode: ToolMode,
@@ -670,19 +696,135 @@ async fn fetch_tools(conn: &Conn) -> Result<Value, String> {
     })
 }
 
-/// Whether the loaded chat template can carry tool schemas.
-async fn supports_tools(conn: &Conn) -> bool {
+/// Whether the loaded chat template can carry tool schemas, and whether the
+/// engine can see pictures at all.
+async fn engine_caps(conn: &Conn) -> (bool, bool) {
     let sent = conn.request(reqwest::Method::GET, "/health").send().await;
     match sent {
         Ok(resp) => match resp.json::<Value>().await {
-            Ok(body) => body
-                .get("supports_tools")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            Err(_) => false,
+            Ok(body) => (
+                body.get("supports_tools")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                body.get("supports_vision")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ),
+            Err(_) => (false, false),
         },
-        Err(_) => false,
+        Err(_) => (false, false),
     }
+}
+
+/// `data:` URLs for referenced images, resolved at most once per turn.
+///
+/// The tool loop can run many rounds and rebuilds the request every round, so
+/// without this a single attachment would be re-downloaded from the gateway up
+/// to `MAX_ROUNDS` times. A `None` entry is a remembered failure: a picture the
+/// gateway no longer has stays as text rather than being re-requested.
+type ImageCache = std::collections::HashMap<String, Option<String>>;
+
+/// Reads resolved `data:` URLs out of the turn's image cache.
+struct CachedImages<'a>(&'a ImageCache);
+
+impl etern_core::ImageSource for CachedImages<'_> {
+    fn data_url(&self, path: &str) -> Option<String> {
+        self.0.get(path).cloned().flatten()
+    }
+}
+
+/// Builds the engine request messages from the transcript.
+///
+/// Text-only messages are handed over untouched. When the engine can see
+/// pictures, the newest [`MAX_IMAGES_IN_REQUEST`] `[[images/…]]` references are
+/// turned into multimodal `content` arrays; everything older is reduced to its
+/// prose, which is exactly what the edge model sees, so both tiers agree on what
+/// is in context. A reference whose bytes cannot be fetched is likewise left as
+/// text — a picture deleted since must not make the turn fail.
+async fn wire_messages(
+    conn: &Conn,
+    messages: &[ChatMessage],
+    vision: bool,
+    cache: &mut ImageCache,
+) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    for message in messages {
+        let mut value = json!({ "role": message.role, "content": message.content });
+        if let Some(name) = &message.name {
+            value["name"] = json!(name);
+        }
+        if let Some(calls) = &message.tool_calls {
+            value["tool_calls"] = calls.clone();
+        }
+        if let Some(id) = &message.tool_call_id {
+            value["tool_call_id"] = json!(id);
+        }
+        out.push(value);
+    }
+
+    if !vision {
+        return out;
+    }
+    let stale = etern_core::stale_image_refs(
+        out.iter().filter_map(|m| m["content"].as_str()),
+        MAX_IMAGES_IN_REQUEST,
+    );
+    // Resolve the bytes first: `expand` is synchronous because the phone's
+    // Kotlin twin has no I/O either, so every fetch happens up front here.
+    let mut wanted: Vec<String> = Vec::new();
+    for value in &out {
+        let Some(content) = value["content"].as_str() else {
+            continue;
+        };
+        for path in etern_core::image_refs(content) {
+            if !stale.contains(&path) && !cache.contains_key(&path) && !wanted.contains(&path) {
+                wanted.push(path);
+            }
+        }
+    }
+    for path in wanted {
+        let url = fetch_image(conn, &path).await;
+        cache.insert(path, url);
+    }
+
+    for value in &mut out {
+        let Some(content) = value["content"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        if etern_core::image_refs(&content).is_empty() {
+            continue;
+        }
+        let prose = etern_core::remove_image_refs(&content, &stale);
+        let expanded = etern_core::expand_image_refs(&prose, &CachedImages(cache));
+        // Unresolvable references collapse to prose, which is what `expand`
+        // returning `None` means; the turn must still go through.
+        value["content"] = expanded.unwrap_or_else(|| json!(etern_core::strip_image_refs(&prose)));
+    }
+    out
+}
+
+/// Fetches one stored image from the gateway as a `data:` URL.
+async fn fetch_image(conn: &Conn, path: &str) -> Option<String> {
+    let url = format!("/etern/images/{}", path.trim_start_matches('/'));
+    let resp = conn.request(reqwest::Method::GET, &url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let bytes = resp.bytes().await.ok()?;
+    // A picture the engine cannot fit is worse than no picture: the request
+    // would be rejected wholesale and the whole turn would fail.
+    if bytes.len() > MAX_INLINE_IMAGE_BYTES {
+        return None;
+    }
+    let encoded =
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes.as_ref());
+    Some(format!("data:{mime};base64,{encoded}"))
 }
 
 /// A tool call and what the gateway made of it.
@@ -751,7 +893,27 @@ impl Executed {
             name: self.name.clone(),
             ok: self.ok,
             error: (!self.ok).then(|| self.payload.clone()),
+            image: self.generated_image(),
         }
+    }
+
+    /// The picture this call produced, if any.
+    ///
+    /// `generate_image` answers `{"status":"generated","path":"images/…"}` on
+    /// success and `{"status":"unavailable",…}` when the image server refused;
+    /// only the first has something to display.
+    fn generated_image(&self) -> Option<String> {
+        if !self.ok || self.name != etern_core::tool::GENERATE_IMAGE {
+            return None;
+        }
+        let value = serde_json::from_str::<Value>(&self.payload).ok()?;
+        if value.get("status").and_then(Value::as_str) != Some("generated") {
+            return None;
+        }
+        value
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
     }
 }
 
