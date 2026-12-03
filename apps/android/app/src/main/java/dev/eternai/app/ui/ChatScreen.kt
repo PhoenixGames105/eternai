@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,12 +14,18 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.OutlinedIconButton
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import dev.eternai.app.engine.ImageRefs
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.ui.draw.clip
@@ -229,6 +236,12 @@ fun ChatScreen(vm: ChatViewModel) {
 
             val listState = rememberLazyListState()
             val bubbles = ui.bubbles
+            // Pictures are fetched lazily and only while online: the transcript
+            // stores references, so a bubble needs its bytes fetched once and
+            // then shows them from the cache.
+            LaunchedEffect(bubbles) {
+                vm.loadImages(bubbles.map { it.text })
+            }
             // The turn's tool group is seeded before the first token so the list never
             // grows mid-turn, which means the bubble that actually grows is the reply
             // itself — that is what auto-scroll has to follow, not the last row.
@@ -259,7 +272,11 @@ fun ChatScreen(vm: ChatViewModel) {
                         // While a turn streams, its user and assistant bubbles both
                         // carry the bare turn id, so the role is part of the key.
                         items(bubbles, key = { it.id + it.role }) { bubble ->
-                            BubbleRow(bubble, onDelete = { vm.deleteBubble(bubble.id) })
+                            BubbleRow(
+                                bubble,
+                                images = ui.images,
+                                onDelete = { vm.deleteBubble(bubble.id) },
+                            )
                         }
                         // The turn's tool group is seeded before the first token so the
                         // list does not grow mid-turn; only a group with steps, or a
@@ -280,6 +297,15 @@ fun ChatScreen(vm: ChatViewModel) {
             // On the cover display a single row leaves the text field so narrow
             // that even its label wraps to three lines, so the voice toggles move
             // to a second row and the field keeps the full width.
+            val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+                if (uri != null) vm.attach(uri)
+            }
+            fun onAttach() {
+                picker.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                )
+            }
+            AttachmentStrip(ui.attachments, onRemove = { vm.removeAttachment(it) })
             if (wide) {
                 Row(
                     Modifier
@@ -294,6 +320,7 @@ fun ChatScreen(vm: ChatViewModel) {
                         onMic = { onMic() },
                         onToggleSpeak = { vm.toggleSpeakReplies() },
                     )
+                    if (ui.vision) AttachButton(enabled = !ui.busy, onAttach = { onAttach() })
                     OutlinedTextField(
                         value = prompt,
                         onValueChange = { prompt = it },
@@ -305,9 +332,9 @@ fun ChatScreen(vm: ChatViewModel) {
                     )
                     SendButton(
                         busy = ui.busy,
-                        enabled = prompt.isNotBlank(),
+                        enabled = prompt.isNotBlank() || ui.attachments.any { it.path != null },
                         onSend = {
-                            vm.send(prompt)
+                            vm.send(prompt, ui.attachments)
                             prompt = ""
                         },
                         onStop = { vm.stop() },
@@ -336,9 +363,9 @@ fun ChatScreen(vm: ChatViewModel) {
                         )
                         SendButton(
                             busy = ui.busy,
-                            enabled = prompt.isNotBlank(),
+                            enabled = prompt.isNotBlank() || ui.attachments.any { it.path != null },
                             onSend = {
-                                vm.send(prompt)
+                                vm.send(prompt, ui.attachments)
                                 prompt = ""
                             },
                             onStop = { vm.stop() },
@@ -351,6 +378,7 @@ fun ChatScreen(vm: ChatViewModel) {
                             onMic = { onMic() },
                             onToggleSpeak = { vm.toggleSpeakReplies() },
                         )
+                        if (ui.vision) AttachButton(enabled = !ui.busy, onAttach = { onAttach() })
                     }
                 }
             }
@@ -500,6 +528,17 @@ private fun VoiceControls(
         contentPadding = compact,
     ) {
         Text(if (ui.speakReplies) "Speak on" else "Speak off", maxLines = 1)
+    }
+}
+
+/**
+ * Opens the system photo picker. Only shown while a vision-capable desktop model
+ * is the one being prompted; the edge model cannot see pictures.
+ */
+@Composable
+private fun AttachButton(enabled: Boolean, onAttach: () -> Unit) {
+    OutlinedIconButton(onClick = onAttach, enabled = enabled) {
+        Icon(Icons.Filled.Add, contentDescription = "Attach a picture")
     }
 }
 
@@ -1058,7 +1097,11 @@ private fun ToolGroupCard(bubble: ChatViewModel.Bubble, onLongPress: () -> Unit)
 }
 
 @Composable
-private fun BubbleRow(bubble: ChatViewModel.Bubble, onDelete: () -> Unit) {
+private fun BubbleRow(
+    bubble: ChatViewModel.Bubble,
+    images: Map<String, android.graphics.Bitmap?>,
+    onDelete: () -> Unit,
+) {
     // Long-press opens a small menu. Copy alone used to be the whole gesture, but
     // deleting a message the model keeps re-reading needs an escape hatch that is
     // not buried in Settings.
@@ -1066,6 +1109,7 @@ private fun BubbleRow(bubble: ChatViewModel.Bubble, onDelete: () -> Unit) {
     val context = LocalContext.current
     var menuOpen by remember(bubble.id) { mutableStateOf(false) }
     var confirmDelete by remember(bubble.id) { mutableStateOf(false) }
+    var zoomed by remember(bubble.id) { mutableStateOf<String?>(null) }
     val deletable = !bubble.streaming
     val copyText = if (bubble.role == "tools") toolGroupText(bubble.steps) else bubble.text
     val copyable = copyText.isNotBlank() && deletable
@@ -1076,6 +1120,10 @@ private fun BubbleRow(bubble: ChatViewModel.Bubble, onDelete: () -> Unit) {
     } else {
         Modifier
     }
+    // The stored message keeps `[[images/…]]` markers; the prose reads better
+    // without them, and the pictures get their own row underneath.
+    val refs = ImageRefs.refs(bubble.text)
+    val prose = if (refs.isEmpty()) bubble.text else ImageRefs.strip(bubble.text)
 
     val fromUser = bubble.role == "user"
     Row(
@@ -1100,15 +1148,23 @@ private fun BubbleRow(bubble: ChatViewModel.Bubble, onDelete: () -> Unit) {
                     modifier = Modifier.widthIn(max = 520.dp).then(menuModifier),
                 ) {
                     Column(Modifier.padding(12.dp)) {
-                        if (!fromUser) {
+                        if (prose.isNotEmpty() || bubble.streaming) {
                             Text(
-                                bubble.text.ifEmpty { if (bubble.streaming) "..." else "" },
+                                prose.ifEmpty { if (bubble.streaming) "..." else "" },
                                 style = MaterialTheme.typography.bodyMedium,
                             )
-                        } else {
-                            Text(bubble.text, style = MaterialTheme.typography.bodyMedium)
+                        }
+                        if (refs.isNotEmpty()) {
+                            refs.forEach { path ->
+                                MessageImage(path, images[path], onZoom = { zoomed = path })
+                            }
                         }
                     }
+                }
+            }
+            zoomed?.let { path ->
+                images[path]?.let { bitmap ->
+                    ImageDialog(bitmap, onDismiss = { zoomed = null })
                 }
             }
             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
@@ -1159,3 +1215,100 @@ private fun BubbleRow(bubble: ChatViewModel.Bubble, onDelete: () -> Unit) {
         )
     }
 }
+
+/**
+ * One picture attached to a message.
+ *
+ * A path the app cannot fetch — offline, or deleted on the desktop — degrades to
+ * the reference as text, which is exactly what the model is shown in that case.
+ */
+@Composable
+private fun MessageImage(path: String, bitmap: android.graphics.Bitmap?, onZoom: () -> Unit) {
+    if (bitmap == null) {
+        Text(
+            path,
+            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        return
+    }
+    Image(
+        bitmap = bitmap.asImageBitmap(),
+        contentDescription = path,
+        contentScale = ContentScale.Fit,
+        modifier = Modifier
+            .padding(top = 6.dp)
+            .widthIn(max = 260.dp)
+            .heightIn(max = 260.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .pointerInput(path) { detectTapGestures(onTap = { onZoom() }) },
+    )
+}
+
+/** Tap a picture to see it full width; tap again, or outside, to close. */
+@Composable
+private fun ImageDialog(bitmap: android.graphics.Bitmap, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+        text = {
+            Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+    )
+}
+
+/**
+ * Thumbnails waiting in the composer, with the picture count still free.
+ *
+ * Nothing is shown until an upload has produced a path, so a picture that failed
+ * to leave the phone never looks like it was sent.
+ */
+@Composable
+private fun AttachmentStrip(attachments: List<ChatViewModel.Attachment>, onRemove: (String) -> Unit) {
+    if (attachments.isEmpty()) return
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(bottom = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        attachments.forEach { item ->
+            Box(Modifier.size(56.dp)) {
+                if (item.uploading || item.preview == null) {
+                    Card(
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(Modifier.size(18.dp))
+                        }
+                    }
+                } else {
+                    Image(
+                        bitmap = item.preview.asImageBitmap(),
+                        contentDescription = item.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(8.dp)),
+                    )
+                }
+                IconButton(
+                    onClick = { onRemove(item.id) },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(20.dp)
+                        .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.6f), CircleShape),
+                ) {
+                    Text("×", color = Color.White, style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+    }
+}
+

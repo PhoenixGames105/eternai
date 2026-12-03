@@ -179,6 +179,8 @@ pub struct HealthInfo {
     pub template_sha: String,
     pub n_ctx: i64,
     pub supports_tools: bool,
+    /// The engine accepts pictures, so the app can offer to attach one.
+    pub supports_vision: bool,
     /// Pin the gateway is serving now; a change means the cert was replaced.
     pub cert_pin: Option<String>,
     pub lan_ip: String,
@@ -781,6 +783,7 @@ pub fn parse_health(json: String) -> HealthInfo {
             template_sha: String::new(),
             n_ctx: 0,
             supports_tools: false,
+            supports_vision: false,
             cert_pin: None,
             lan_ip: String::new(),
             tls_port: 0,
@@ -800,6 +803,7 @@ pub fn parse_health(json: String) -> HealthInfo {
         template_sha: v["template_sha"].as_str().unwrap_or("").to_string(),
         n_ctx: v["n_ctx"].as_i64().unwrap_or(0),
         supports_tools: v["supports_tools"].as_bool().unwrap_or(false),
+        supports_vision: v["supports_vision"].as_bool().unwrap_or(false),
         cert_pin: v["cert_pin"].as_str().map(|s| s.to_string()),
         lan_ip: v["lan_ip"].as_str().unwrap_or("").to_string(),
         tls_port: v["tls_port"].as_i64().unwrap_or(0),
@@ -1116,7 +1120,7 @@ mod tests {
             r#"{"gateway_reachable":true,"engine_ready":"ready","engine_ready_s":true,
                 "fail_over":false,"waking":false,"model":"big.gguf","template_sha":"ab12",
                 "n_ctx":200000,"token_source":"measured","safety_margin":1.15,
-                "supports_tools":true,"supports_vision":false,"engine_loaded":true,
+                "supports_tools":true,"supports_vision":true,"engine_loaded":true,
                 "cert_pin":"deadbeef","lan_ip":"192.168.1.10","tls_port":8443}"#
                 .to_string(),
         );
@@ -1126,6 +1130,7 @@ mod tests {
         assert_eq!(h.engine_state, "ready");
         assert_eq!(h.n_ctx, 200_000);
         assert!(h.supports_tools);
+        assert!(h.supports_vision);
         assert_eq!(h.cert_pin.as_deref(), Some("deadbeef"));
         assert_eq!(h.tls_port, 8443);
     }

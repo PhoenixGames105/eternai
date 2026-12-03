@@ -1,12 +1,14 @@
 package dev.eternai.app.net
 
 import dev.eternai.app.data.Prefs
+import dev.eternai.app.engine.ImageRefs
 import dev.eternai.core.DeviceIdentity
 import java.util.concurrent.TimeUnit
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
 
@@ -185,6 +187,46 @@ class GatewayClient(private val prefs: Prefs) {
         post("/etern/tools/execute", device, bodyJson)
 
     /**
+     * Stores a picture in the desktop's `images/` sandbox and returns its
+     * sandbox-relative path, which the caller puts in the message as `[[path]]`.
+     */
+    fun uploadImage(device: DeviceIdentity, dataBase64: String, name: String?): String {
+        val body = JSONObject()
+            .put("data", dataBase64)
+            .apply { if (name != null) put("name", name) }
+        return post("/etern/images", device, body.toString())
+    }
+
+    /**
+     * A stored picture as a `data:` URL, or null when it cannot be had.
+     *
+     * Null rather than an exception: an attachment that went missing on the
+     * desktop must not fail the turn, it just stays text in the transcript.
+     */
+    fun fetchImage(device: DeviceIdentity, path: String): String? {
+        if (!path.startsWith("images/") || path.contains("..")) return null
+        val (_, c) = client()
+        return try {
+            c.newCall(
+                Request.Builder()
+                    .url("${baseUrl()}/etern/images/$path")
+                    .header("authorization", "Bearer ${device.token}")
+                    .build(),
+            ).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val bytes = resp.body?.bytes() ?: return null
+                if (bytes.size > MAX_INLINE_IMAGE_BYTES) return null
+                val mime = resp.header("content-type") ?: "application/octet-stream"
+                "data:$mime;base64,${android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)}"
+            }
+        } catch (e: java.io.IOException) {
+            null
+        } catch (e: javax.net.ssl.SSLException) {
+            null
+        }
+    }
+
+    /**
      * Streaming chat completion. Returns the raw SSE body as a cold flow of
      * `data:` payloads; the caller assembles deltas.
      */
@@ -281,5 +323,8 @@ class GatewayClient(private val prefs: Prefs) {
          * this long is treated as a lost connection.
          */
         const val STREAM_READ_TIMEOUT_SECONDS = 900L
+
+        /** Same ceiling as the desktop shell, so both tiers inline the same pictures. */
+        val MAX_INLINE_IMAGE_BYTES = ImageRefs.MAX_INLINE_IMAGE_BYTES
     }
 }

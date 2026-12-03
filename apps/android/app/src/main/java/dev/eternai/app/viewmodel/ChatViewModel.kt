@@ -11,6 +11,7 @@ import dev.eternai.app.data.RemoteThinking
 import dev.eternai.app.engine.Engine
 import dev.eternai.app.engine.Finish
 import dev.eternai.app.engine.GatewayEngine
+import dev.eternai.app.engine.ImageRefs
 import dev.eternai.app.engine.ImportResult
 import dev.eternai.app.engine.LlamaEdgeEngine
 import dev.eternai.app.engine.PersonalityPrompt
@@ -130,6 +131,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         engineState = state.health?.engineState ?: "offline",
                         model = state.health?.model.orEmpty(),
                         failures = state.consecutiveFailures,
+                        // Only offer attachments while a model that can see them
+                        // is the one being prompted.
+                        vision = state.health?.supportsVision == true &&
+                            state.decision.target == "high_power",
                     )
                 }
             }
@@ -151,6 +156,21 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val failed: Boolean = false,
         /** Tool calls behind a [TOOL_GROUP] bubble, in the order they ran. */
         val steps: List<ToolStep> = emptyList(),
+    )
+
+    /**
+     * One picture waiting in the composer.
+     *
+     * It is uploaded the moment it is picked, so [path] is known before the user
+     * hits send and a picture the desktop refuses never becomes a message that
+     * silently loses its attachment.
+     */
+    data class Attachment(
+        val id: String,
+        val name: String,
+        val preview: android.graphics.Bitmap?,
+        val path: String? = null,
+        val uploading: Boolean = true,
     )
 
     /**
@@ -205,11 +225,161 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val edgeBackend: EdgeBackend = EdgeBackend.Cpu,
         /** Opens the embedded server's log viewer. */
         val showServerLog: Boolean = false,
+        /** Pictures waiting in the composer, oldest first. */
+        val attachments: List<Attachment> = emptyList(),
+        /** The desktop model can see pictures, so attaching one is offered. */
+        val vision: Boolean = false,
+        /**
+         * Decoded pictures by `images/…` path. A key mapped to null means the
+         * bytes could not be had — offline, or deleted — and the bubble shows the
+         * reference as text instead.
+         */
+        val images: Map<String, android.graphics.Bitmap?> = emptyMap(),
     ) {
         val online: Boolean get() = target == "high_power"
     }
 
     fun consumeNotice() = _ui.update { it.copy(notice = null) }
+
+    // -------------------------------------------------------------------- images
+
+    /**
+     * Queues a picked picture and uploads it right away.
+     *
+     * Uploading on pick rather than on send means a picture the desktop refuses
+     * (too big, not an image) is reported while the user is still composing, and
+     * a picture they attached offline never pretends to be there.
+     */
+    fun attach(uri: Uri) {
+        val state = _ui.value
+        if (state.busy || !state.online) return
+        if (state.attachments.size >= MAX_ATTACHMENTS) {
+            _ui.update { it.copy(notice = "Only $MAX_ATTACHMENTS pictures per message.") }
+            return
+        }
+        val id = "att-" + System.nanoTime()
+        val name = attachmentName(uri)
+        _ui.update {
+            it.copy(attachments = it.attachments + Attachment(id, name, preview = null))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val bytes = runCatching {
+                eternApp.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            }.getOrNull()
+            if (bytes == null || bytes.size > ImageRefs.MAX_INLINE_IMAGE_BYTES) {
+                dropAttachment(id)
+                _ui.update {
+                    it.copy(notice = "That picture could not be read or is larger than 8 MB.")
+                }
+                return@launch
+            }
+            val encoded = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+            val device = prefs.device
+            if (device == null) {
+                dropAttachment(id)
+                _ui.update { it.copy(notice = "Not paired: cannot store a picture.") }
+                return@launch
+            }
+            try {
+                val reply = org.json.JSONObject(eternApp.gateway.uploadImage(device, encoded, name))
+                val path = reply.optString("path").takeIf { it.isNotEmpty() }
+                    ?: error("gateway returned no path")
+                _ui.update {
+                    it.copy(
+                        attachments = it.attachments.map { a ->
+                            if (a.id == id) {
+                                a.copy(path = path, uploading = false, preview = decodePreview(bytes))
+                            } else {
+                                a
+                            }
+                        },
+                        images = it.images + (path to decodeBitmap(bytes)),
+                    )
+                }
+            } catch (e: Exception) {
+                dropAttachment(id)
+                _ui.update { it.copy(notice = "Upload failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun removeAttachment(id: String) = dropAttachment(id)
+
+    private fun dropAttachment(id: String) {
+        _ui.update { it.copy(attachments = it.attachments.filterNot { a -> a.id == id }) }
+    }
+
+    /**
+     * Decodes the pictures a message references, for display.
+     *
+     * Already-known paths are skipped, including the ones known to be missing: a
+     * transcript scrolled past dozens of times must not re-request a deleted file
+     * every pass.
+     */
+    fun loadImages(texts: List<String>) {
+        val wanted = texts.flatMap { ImageRefs.refs(it) }.distinct()
+            .filterNot { _ui.value.images.containsKey(it) }
+        if (wanted.isEmpty() || !_ui.value.online) return
+        val device = prefs.device ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            for (path in wanted) {
+                val url = eternApp.gateway.fetchImage(device, path)
+                val bitmap = url?.let { decodeDataUrl(it) }
+                _ui.update { state ->
+                    // Bounded: a long transcript of pictures must not accumulate
+                    // bitmaps until the process is killed. Oldest entries go first.
+                    val kept = state.images.toMutableMap()
+                    if (kept.size >= IMAGE_CACHE_MAX) {
+                        val drop = kept.keys.take(kept.size - IMAGE_CACHE_MAX + 1).toList()
+                        drop.forEach(kept::remove)
+                    }
+                    state.copy(images = kept + (path to bitmap))
+                }
+            }
+        }
+    }
+
+    private fun attachmentName(uri: Uri): String {
+        val cursor = runCatching {
+            eternApp.contentResolver.query(uri, null, null, null, null)
+        }.getOrNull() ?: return uri.lastPathSegment ?: "photo.jpg"
+        cursor.use {
+            val index = it.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+            if (index >= 0 && it.moveToFirst()) return it.getString(index)
+        }
+        return uri.lastPathSegment ?: "photo.jpg"
+    }
+
+    private fun decodeDataUrl(url: String): android.graphics.Bitmap? {
+        val comma = url.indexOf(',')
+        if (comma < 0) return null
+        val bytes = runCatching {
+            android.util.Base64.decode(url.substring(comma + 1), android.util.Base64.NO_WRAP)
+        }.getOrNull() ?: return null
+        return decodeBitmap(bytes)
+    }
+
+    /**
+     * Decodes a picture no longer than [maxEdge] on its longest side.
+     *
+     * A phone photo is easily 4000x3000, which is 48 MB decoded — several of those
+     * in a transcript is enough to end the process. `inJustDecodeBounds` costs one
+     * header pass, so the sample factor is chosen before any pixels are allocated.
+     */
+    private fun decodeBitmap(bytes: ByteArray, maxEdge: Int = DISPLAY_PX): android.graphics.Bitmap? =
+        runCatching {
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+            val options = android.graphics.BitmapFactory.Options().apply {
+                inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, maxEdge)
+            }
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        }.getOrNull()
+
+    /** Previews are smaller again; they sit in a 56dp strip. */
+    private fun decodePreview(bytes: ByteArray): android.graphics.Bitmap? =
+        decodeBitmap(bytes, PREVIEW_PX)
 
     // ------------------------------------------------------------------- voice
 
@@ -344,8 +514,19 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun send(prompt: String) {
-        val text = prompt.trim()
+    /**
+     * Sends a prompt, optionally with pictures already uploaded by [attach].
+     *
+     * Attachments become `[[images/…]]` lines on their own after the text, which
+     * is the shape the desktop composes too; the reference is what is stored, and
+     * only a vision request expands it into a picture.
+     */
+    fun send(prompt: String, attachments: List<Attachment> = emptyList()) {
+        val ready = attachments.mapNotNull { it.path }
+        var text = prompt.trim()
+        if (ready.isNotEmpty()) {
+            text = (listOf(text) + ready.map { "[[$it]]" }).filter { it.isNotEmpty() }.joinToString("\n")
+        }
         if (text.isEmpty() || _ui.value.busy) return
 
         val turnId = mintTurnId()
@@ -357,6 +538,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             // jump while the user is reading the answer stream by.
             it.copy(
                 busy = true,
+                attachments = emptyList(),
                 bubbles = it.bubbles +
                     Bubble(turnId, "user", text) +
                     Bubble(turnId, "assistant", "", streaming = true) +
@@ -909,6 +1091,18 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private companion object {
         const val BYTES_PER_MB = 1024L * 1024L
+
+        /** Same ceiling as the desktop composer, so both sides behave alike. */
+        const val MAX_ATTACHMENTS = 4
+
+        /** Longest edge of a composer thumbnail, in pixels. */
+        const val PREVIEW_PX = 160
+
+        /** Longest edge of a picture shown in a bubble; the dialog reuses it. */
+        const val DISPLAY_PX = 1024
+
+        /** Decoded pictures held for display, oldest evicted first. */
+        const val IMAGE_CACHE_MAX = 12
     }
 
     override fun onCleared() {
@@ -981,6 +1175,19 @@ private const val DEFAULT_HIGH_POWER_CTX = 8192L
  */
 internal fun highPowerContext(nCtx: Long): Long =
     maxOf(if (nCtx > 0) nCtx else DEFAULT_HIGH_POWER_CTX, OutboxSync.DEFAULT_EDGE_CTX)
+
+/**
+ * Largest power of two that keeps the longest edge at or above [maxEdge].
+ *
+ * `BitmapFactory` only honours power-of-two subsampling, and decoding a camera
+ * photo at full size costs ~4 bytes per pixel — 48 MB for a 12 MP image, which
+ * is more than the app's whole heap once a transcript holds several.
+ */
+internal fun sampleSize(width: Int, height: Int, maxEdge: Int): Int {
+    var sample = 1
+    while (maxOf(width, height) / (sample * 2) >= maxEdge) sample *= 2
+    return sample
+}
 
 /** Longest tool payload shown in the expanded group. */
 private const val MAX_DETAIL_CHARS = 240
@@ -1114,6 +1321,7 @@ internal fun toolLabel(name: String, ok: Boolean): String {
         "write_file" -> "wrote a file"
         "list_dir" -> "listed a folder"
         "fetch_page" -> "fetched a page"
+        "generate_image" -> "made an image"
         "web_search" -> "searched the web"
         "remember" -> "saved a memory"
         "recall" -> "searched memories"

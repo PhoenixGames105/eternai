@@ -2081,6 +2081,11 @@ data class HealthInfo (
     var `supportsTools`: kotlin.Boolean
     , 
     /**
+     * The engine accepts pictures, so the app can offer to attach one.
+     */
+    var `supportsVision`: kotlin.Boolean
+    , 
+    /**
      * Pin the gateway is serving now; a change means the cert was replaced.
      */
     var `certPin`: kotlin.String?
@@ -2113,6 +2118,7 @@ public object FfiConverterTypeHealthInfo: FfiConverterRustBuffer<HealthInfo> {
             FfiConverterString.read(buf),
             FfiConverterLong.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterLong.read(buf),
@@ -2129,6 +2135,7 @@ public object FfiConverterTypeHealthInfo: FfiConverterRustBuffer<HealthInfo> {
             FfiConverterString.allocationSize(value.`templateSha`) +
             FfiConverterLong.allocationSize(value.`nCtx`) +
             FfiConverterBoolean.allocationSize(value.`supportsTools`) +
+            FfiConverterBoolean.allocationSize(value.`supportsVision`) +
             FfiConverterOptionalString.allocationSize(value.`certPin`) +
             FfiConverterString.allocationSize(value.`lanIp`) +
             FfiConverterLong.allocationSize(value.`tlsPort`)
@@ -2144,6 +2151,7 @@ public object FfiConverterTypeHealthInfo: FfiConverterRustBuffer<HealthInfo> {
             FfiConverterString.write(value.`templateSha`, buf)
             FfiConverterLong.write(value.`nCtx`, buf)
             FfiConverterBoolean.write(value.`supportsTools`, buf)
+            FfiConverterBoolean.write(value.`supportsVision`, buf)
             FfiConverterOptionalString.write(value.`certPin`, buf)
             FfiConverterString.write(value.`lanIp`, buf)
             FfiConverterLong.write(value.`tlsPort`, buf)

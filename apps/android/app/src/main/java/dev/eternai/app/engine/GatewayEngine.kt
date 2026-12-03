@@ -83,22 +83,73 @@ class GatewayEngine(private val app: EternApplication) : Engine {
         app.gateway.cancelActive()
     }
 
-    private fun toWire(messages: List<MessageDto>): JSONArray {
-        val arr = JSONArray()
-        for (m in messages) {
-            val o = JSONObject().put("role", m.role).put("content", m.content)
-            m.name?.let { o.put("name", it) }
-            // Tool fields stay raw JSON strings so they replay byte-for-byte.
-            m.toolCalls?.let { o.put("tool_calls", JSONArray(it)) }
-            m.toolCallId?.let { o.put("tool_call_id", it) }
-            arr.put(o)
+    private fun toWire(messages: List<MessageDto>): JSONArray =
+        // Resolved at most once per path: the tool loop rebuilds the request every
+        // round, and a remembered miss must not be re-fetched. Stored names carry a
+        // timestamp, so a path that resolved stays valid and a miss stays a miss —
+        // the cache never has to be invalidated, only kept small.
+        wireMessages(messages, app.probe.state.value.health?.supportsVision == true) { path ->
+            if (images.containsKey(path)) {
+                images[path]
+            } else {
+                val device = app.prefs.device ?: return@wireMessages null
+                app.gateway.fetchImage(device, path).also { found ->
+                    if (images.size >= IMAGE_CACHE_MAX) images.clear()
+                    images[path] = found
+                }
+            }
         }
-        return arr
-    }
+
+    private val images = HashMap<String, String?>()
 
     private companion object {
         const val TAG = "EternGatewayEngine"
+
+        /** Enough for a long tool loop; beyond it, start over rather than grow. */
+        const val IMAGE_CACHE_MAX = 32
     }
+}
+
+/**
+ * Builds the engine's `messages` array, mirroring `wire_messages()` in the
+ * desktop shell so both tiers send the same thing.
+ *
+ * Text-only messages are handed over untouched. When the engine can see
+ * pictures, the newest [ImageRefs.MAX_IMAGES_IN_REQUEST] references become
+ * multimodal `content` arrays; everything older is reduced to prose, which is
+ * exactly what the edge model sees. A reference whose bytes cannot be fetched is
+ * likewise left as text — a picture deleted since must not fail the turn.
+ */
+internal fun wireMessages(
+    messages: List<MessageDto>,
+    vision: Boolean,
+    dataUrl: (String) -> String?,
+): JSONArray {
+    val arr = JSONArray()
+    for (m in messages) {
+        val o = JSONObject().put("role", m.role).put("content", m.content)
+        m.name?.let { o.put("name", it) }
+        // Tool fields stay raw JSON strings so they replay byte-for-byte.
+        m.toolCalls?.let { o.put("tool_calls", JSONArray(it)) }
+        m.toolCallId?.let { o.put("tool_call_id", it) }
+        arr.put(o)
+    }
+    if (!vision) return arr
+
+    val stale = ImageRefs.staleRefs(
+        (0 until arr.length()).map { arr.getJSONObject(it).getString("content") },
+        ImageRefs.MAX_IMAGES_IN_REQUEST,
+    )
+    for (i in 0 until arr.length()) {
+        val o = arr.getJSONObject(i)
+        val content = o.getString("content")
+        if (ImageRefs.refs(content).isEmpty()) continue
+        val prose = ImageRefs.removeRefs(content, stale)
+        val expanded = ImageRefs.expand(prose, dataUrl)
+        // Unresolvable references collapse to prose; the turn must still go through.
+        o.put("content", expanded ?: ImageRefs.strip(prose))
+    }
+    return arr
 }
 
 /**
