@@ -166,6 +166,24 @@ class GatewayClient(private val prefs: Prefs) {
         )
     }
 
+    fun put(path: String, device: DeviceIdentity, bodyJson: String): String {
+        val (_, c) = client()
+        return execute(
+            c,
+            Request.Builder()
+                .url(baseUrl() + path)
+                .header("authorization", "Bearer ${device.token}")
+                .put(bodyJson.toRequestBody(json))
+                .build(),
+        )
+    }
+
+    fun getImageSettings(device: DeviceIdentity): String =
+        get("/etern/image-settings", device)
+
+    fun putImageSettings(device: DeviceIdentity, bodyJson: String): String =
+        put("/etern/image-settings", device, bodyJson)
+
     /**
      * The tool definitions the desktop advertises for proxy execution.
      *

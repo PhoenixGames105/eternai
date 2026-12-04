@@ -143,6 +143,13 @@ mod tests {
                 )
                 .expect("test tool runtime"),
             ),
+            image_settings: crate::image_settings::ImageSettingsStore::open(
+                &std::env::temp_dir().join(format!(
+                    "etern-proxy-settings-{}",
+                    uuid::Uuid::now_v7()
+                )),
+            )
+            .expect("image settings"),
             tls_pin: None,
             lan_ip: None,
             tailscale_ip: None,

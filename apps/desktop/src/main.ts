@@ -14,6 +14,20 @@ const CONN_KEY = "eternai.conn";
 const PERSONALITY_KEY = "eternai.personality";
 const THINKING_KEY = "eternai.thinking";
 
+interface ImageGenerationSettings {
+  model_decides: boolean;
+  steps: number;
+  cfg_scale: number;
+  appended_text: string;
+}
+
+const DEFAULT_IMAGE_SETTINGS: ImageGenerationSettings = {
+  model_decides: true,
+  steps: 20,
+  cfg_scale: 7,
+  appended_text: "",
+};
+
 interface PersonalitySetting {
   value: string;
   updated_at: number;
@@ -110,6 +124,61 @@ function saveConn() {
   localStorage.setItem(CONN_KEY, JSON.stringify(conn));
 }
 
+const imageModelDecides = document.getElementById("set-image-model-decides") as HTMLInputElement;
+const imageSteps = document.getElementById("set-image-steps") as HTMLInputElement;
+const imageCfgScale = document.getElementById("set-image-cfg-scale") as HTMLInputElement;
+const imageAppendedText = document.getElementById("set-image-appended-text") as HTMLTextAreaElement;
+const imageSettingsStatus = document.getElementById("set-image-status")!;
+
+function showImageSettings(settings: ImageGenerationSettings) {
+  imageModelDecides.checked = settings.model_decides;
+  imageSteps.value = String(settings.steps);
+  imageCfgScale.value = String(settings.cfg_scale);
+  imageAppendedText.value = settings.appended_text;
+  imageSteps.disabled = settings.model_decides;
+  imageCfgScale.disabled = settings.model_decides;
+}
+
+showImageSettings(DEFAULT_IMAGE_SETTINGS);
+
+async function refreshImageSettings() {
+  imageSettingsStatus.className = "status";
+  imageSettingsStatus.textContent = "Loading image generator settings…";
+  try {
+    const settings = (await invoke("image_settings_get", { conn })) as ImageGenerationSettings;
+    showImageSettings(settings);
+    imageSettingsStatus.textContent = "Settings loaded from the gateway.";
+  } catch (err) {
+    imageSettingsStatus.className = "status err";
+    imageSettingsStatus.textContent = String(err);
+  }
+}
+
+imageModelDecides.addEventListener("change", () => {
+  imageSteps.disabled = imageModelDecides.checked;
+  imageCfgScale.disabled = imageModelDecides.checked;
+});
+
+document.getElementById("set-image-save")!.addEventListener("click", async () => {
+  const settings: ImageGenerationSettings = {
+    model_decides: imageModelDecides.checked,
+    steps: Number(imageSteps.value),
+    cfg_scale: Number(imageCfgScale.value),
+    appended_text: imageAppendedText.value,
+  };
+  imageSettingsStatus.className = "status";
+  imageSettingsStatus.textContent = "Saving…";
+  try {
+    const saved = (await invoke("image_settings_set", { conn, settings })) as ImageGenerationSettings;
+    showImageSettings(saved);
+    imageSettingsStatus.className = "status ok";
+    imageSettingsStatus.textContent = "Image generator settings saved to the gateway.";
+  } catch (err) {
+    imageSettingsStatus.className = "status err";
+    imageSettingsStatus.textContent = String(err);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // The gateway is canonical; local turns remain available if recording fails.
 // ---------------------------------------------------------------------------
@@ -157,6 +226,7 @@ tabs.forEach((tab) =>
     if (name === "settings") {
       refreshDevices();
       void refreshPersonalityFromGateway();
+        void refreshImageSettings();
     }
   }),
 );

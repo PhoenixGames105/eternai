@@ -7,6 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.eternai.app.EternApplication
 import dev.eternai.app.data.EdgeBackend
+import dev.eternai.app.data.ImageGenerationSettings
 import dev.eternai.app.data.RemoteThinking
 import dev.eternai.app.engine.Engine
 import dev.eternai.app.engine.Finish
@@ -222,6 +223,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val remoteThinking: String = "",
         /** Desktop-model `reasoning_effort` label; "" uses the template default. */
         val remoteReasoningEffort: String = "",
+        val imageSettings: ImageGenerationSettings = ImageGenerationSettings(),
+        val imageSettingsStatus: String? = null,
         /** True when edge prompts go to the embedded llama.cpp server. */
         val engineIsServer: Boolean = true,
         /** Which compute backend the edge server should use. */
@@ -474,6 +477,54 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         "Saved locally; sync failed: $error"
                     } ?: "Personality synced.",
                 )
+            }
+        }
+    }
+
+    fun refreshImageSettings() {
+        val device = prefs.device ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                ImageGenerationSettings.fromJson(
+                    org.json.JSONObject(eternApp.gateway.getImageSettings(device)),
+                )
+            }.onSuccess { settings ->
+                _ui.update {
+                    it.copy(imageSettings = settings, imageSettingsStatus = "Settings loaded from gateway.")
+                }
+            }.onFailure { error ->
+                _ui.update {
+                    it.copy(imageSettingsStatus = "Could not load image settings: ${error.message}")
+                }
+            }
+        }
+    }
+
+    fun saveImageSettings(settings: ImageGenerationSettings) {
+        val device = prefs.device
+        if (device == null) {
+            _ui.update { it.copy(imageSettingsStatus = "Pair with the desktop gateway to save these settings.") }
+            return
+        }
+        val clean = settings.copy(
+            steps = settings.steps.coerceIn(1, 150),
+            cfgScale = settings.cfgScale.coerceIn(0f, 30f),
+            appendedText = settings.appendedText.take(2000),
+        )
+        _ui.update { it.copy(imageSettings = clean, imageSettingsStatus = "Saving…") }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                ImageGenerationSettings.fromJson(
+                    org.json.JSONObject(eternApp.gateway.putImageSettings(device, clean.toJson().toString())),
+                )
+            }.onSuccess { saved ->
+                _ui.update {
+                    it.copy(imageSettings = saved, imageSettingsStatus = "Image settings saved to gateway.")
+                }
+            }.onFailure { error ->
+                _ui.update {
+                    it.copy(imageSettingsStatus = "Could not save image settings: ${error.message}")
+                }
             }
         }
     }

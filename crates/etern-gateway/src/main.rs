@@ -37,6 +37,7 @@ mod fetch;
 mod health;
 mod image_api;
 mod imagegen;
+mod image_settings;
 mod journal;
 mod journal_api;
 mod props;
@@ -63,6 +64,7 @@ use serde_json::{json, Value};
 use crate::config::GatewayConfig;
 use crate::engine::Engine;
 use crate::health::Health;
+use crate::image_settings::{ImageGenerationSettings, ImageSettingsStore};
 use crate::props::{EngineStatus, PropsCache, TokenSource};
 use crate::websearch::SearxngSearcher;
 
@@ -83,6 +85,8 @@ pub struct AppState {
     /// Shared tool runtime (sandboxed file I/O, `remember`, `web_search`). The
     /// gateway is the desktop, so it always runs the full desktop tool set.
     pub tools: Arc<ToolRuntime>,
+    /// Persistent settings shared by desktop and paired-phone image requests.
+    pub image_settings: ImageSettingsStore,
     /// `base64(SHA-256(DER))` of the self-signed certificate, when TLS is on.
     /// Published on `/health` so a device can pin before it has paired.
     pub tls_pin: Option<String>,
@@ -117,6 +121,8 @@ async fn main() {
     // base URL is configured; otherwise it degrades to an explicit `no_network`
     // result (PLAN §6), which is the correct behaviour before Docker is set up.
     let tools = build_tool_runtime(&cfg);
+    let image_settings = ImageSettingsStore::open(&cfg.tool_root)
+        .unwrap_or_else(|e| panic!("cannot open image generation settings: {e}"));
 
     // TLS material for the LAN listener, when enabled. A failure here is
     // logged but not fatal: the plain listener still serves loopback, and the
@@ -150,6 +156,7 @@ async fn main() {
         store,
         journal: Arc::new(journal_instance),
         tools,
+        image_settings,
         tls_pin: tls_material.as_ref().map(|m| m.pin.clone()),
         lan_ip,
         tailscale_ip,
@@ -258,6 +265,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/etern/search", get(handle_search))
         .route("/etern/tools", get(handle_tools))
         .route("/etern/tools/execute", post(handle_tools_execute))
+        .route(
+            "/etern/image-settings",
+            get(handle_image_settings).put(handle_set_image_settings),
+        )
         .merge(journal_api::routes())
         .merge(sync_api::routes())
         .merge(turns_api::routes())
@@ -619,6 +630,58 @@ async fn handle_tools(
     Json(state.tools.definitions_for_profile(profile)).into_response()
 }
 
+async fn handle_image_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = auth::check_any(&state.cfg, &state.store, &headers) {
+        return err.into();
+    }
+    match state.image_settings.get() {
+        Ok(settings) => Json(settings).into_response(),
+        Err(message) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": {"message": message}})),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_set_image_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Json<ImageGenerationSettings>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Err(err) = auth::check_any(&state.cfg, &state.store, &headers) {
+        return err.into();
+    }
+    let Json(settings) = match body {
+        Ok(settings) => settings,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": "invalid image settings body"}})),
+            )
+                .into_response()
+        }
+    };
+    if let Err(message) = settings.validate() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": message}})),
+        )
+            .into_response();
+    }
+    if let Err(message) = state.image_settings.set(settings.clone()) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": {"message": message}})),
+        )
+            .into_response();
+    }
+    Json(settings).into_response()
+}
+
 /// Query parameters of `GET /etern/tools`.
 #[derive(Debug, serde::Deserialize)]
 pub struct ToolsQuery {
@@ -697,6 +760,24 @@ async fn handle_tools_execute(
     let model = req.model.unwrap_or_else(|| "unknown".to_string());
     let turn_id = req.turn_id.unwrap_or_else(|| "unknown".to_string());
     let now_ms = chrono::Utc::now().timestamp_millis();
+    let image_settings = if req
+        .calls
+        .iter()
+        .any(|call| call.name == etern_core::tool::GENERATE_IMAGE)
+    {
+        match state.image_settings.get() {
+            Ok(settings) => Some(settings),
+            Err(message) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": {"message": message}})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
 
     // File I/O and the blocking SearXNG client must not run on an async worker.
     let runtime = state.tools.clone();
@@ -704,7 +785,15 @@ async fn handle_tools_execute(
         req.calls
             .iter()
             .map(|call| {
-                let outcome = runtime.execute(&call.name, &call.arguments, &model, &turn_id, now_ms);
+                let arguments = if call.name == etern_core::tool::GENERATE_IMAGE {
+                    image_settings
+                        .as_ref()
+                        .expect("settings loaded when an image call is present")
+                        .apply(&call.arguments)
+                } else {
+                    call.arguments.clone()
+                };
+                let outcome = runtime.execute(&call.name, &arguments, &model, &turn_id, now_ms);
                 let mut obj = match outcome {
                     Ok(res) => json!({ "ok": true, "content": res.content }),
                     Err(err) => json!({ "ok": false, "retryable": err.retryable, "error": err.to_result_value()["error"] }),
@@ -764,6 +853,7 @@ pub(crate) mod tests_support {
                     .expect("journal"),
             ),
             tools,
+            image_settings: ImageSettingsStore::open(&tools_dir).expect("image settings"),
             tls_pin: None,
             lan_ip: None,
             tailscale_ip: None,
@@ -806,6 +896,7 @@ mod tests {
                     .expect("journal"),
             ),
             tools,
+            image_settings: ImageSettingsStore::open(&dir).expect("image settings"),
             tls_pin: None,
             lan_ip: None,
             tailscale_ip: None,
@@ -818,6 +909,10 @@ mod tests {
             .route("/etern/search", get(handle_search))
             .route("/etern/tools", get(handle_tools))
             .route("/etern/tools/execute", post(handle_tools_execute))
+            .route(
+                "/etern/image-settings",
+                get(handle_image_settings).put(handle_set_image_settings),
+            )
             .with_state(state)
     }
 
@@ -1118,5 +1213,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn image_settings_are_readable_and_persisted_through_the_api() {
+        let state = test_state(None);
+        let settings = json!({
+            "model_decides": false,
+            "steps": 36,
+            "cfg_scale": 5.5,
+            "appended_text": "<lora:portrait:0.8>"
+        });
+        let response = app(state.clone())
+            .oneshot(
+                Request::put("/etern/image-settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(settings.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app(state)
+            .oneshot(Request::get("/etern/image-settings").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, settings);
+    }
+
+    #[tokio::test]
+    async fn image_settings_reject_invalid_values_and_require_auth() {
+        let state = test_state(Some("s3cret"));
+        let unauthorized = app(state.clone())
+            .oneshot(
+                Request::get("/etern/image-settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let invalid = app(state)
+            .oneshot(
+                Request::put("/etern/image-settings")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer s3cret")
+                    .body(Body::from(json!({
+                        "model_decides": false,
+                        "steps": 999,
+                        "cfg_scale": 7.0,
+                        "appended_text": ""
+                    }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     }
 }

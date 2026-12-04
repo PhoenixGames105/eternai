@@ -717,8 +717,12 @@ private fun ModelSheet(vm: ChatViewModel) {
     val models = remember(ui.showModels, ui.modelsVersion) { vm.availableModels() }
     var confirmClear by remember { mutableStateOf(false) }
     var personalityDraft by remember(ui.personality) { mutableStateOf(ui.personality) }
+    var imageSettingsDraft by remember(ui.imageSettings) { mutableStateOf(ui.imageSettings) }
     LaunchedEffect(ui.showModels) {
-        if (ui.showModels) vm.refreshPersonality()
+        if (ui.showModels) {
+            vm.refreshPersonality()
+            vm.refreshImageSettings()
+        }
     }
 
     // The model directory is private storage, unreachable for a file manager on
@@ -828,6 +832,85 @@ private fun ModelSheet(vm: ChatViewModel) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            Spacer(Modifier.height(16.dp))
+
+            Text("Image generator", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Shared with the desktop. The appended text is always added to the end of the positive prompt.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Let the model decide steps and CFG scale", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "When enabled, the model's tool arguments are used. Appended prompt text still applies.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = imageSettingsDraft.modelDecides,
+                    onCheckedChange = {
+                        imageSettingsDraft = imageSettingsDraft.copy(modelDecides = it)
+                    },
+                )
+            }
+            Text(
+                "Sampling steps: ${imageSettingsDraft.steps}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (imageSettingsDraft.modelDecides) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+            )
+            Slider(
+                value = imageSettingsDraft.steps.toFloat(),
+                onValueChange = { imageSettingsDraft = imageSettingsDraft.copy(steps = it.toInt()) },
+                valueRange = 1f..150f,
+                enabled = !imageSettingsDraft.modelDecides,
+            )
+            Text(
+                "CFG scale: " + "%.1f".format(imageSettingsDraft.cfgScale),
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (imageSettingsDraft.modelDecides) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+            )
+            Slider(
+                value = imageSettingsDraft.cfgScale,
+                onValueChange = { imageSettingsDraft = imageSettingsDraft.copy(cfgScale = it) },
+                valueRange = 0f..30f,
+                enabled = !imageSettingsDraft.modelDecides,
+            )
+            OutlinedTextField(
+                value = imageSettingsDraft.appendedText,
+                onValueChange = { imageSettingsDraft = imageSettingsDraft.copy(appendedText = it.take(2000)) },
+                label = { Text("Appended positive-prompt text") },
+                supportingText = { Text("For example, a LoRA activation tag. Maximum 2000 characters.") },
+                modifier = Modifier.fillMaxWidth(),
+                minLines = 2,
+                maxLines = 4,
+            )
+            OutlinedButton(
+                onClick = { vm.saveImageSettings(imageSettingsDraft) },
+                enabled = !ui.busy,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Save image generator settings") }
+            ui.imageSettingsStatus?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Spacer(Modifier.height(16.dp))
 
             Row(

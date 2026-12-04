@@ -340,6 +340,8 @@ mod tests {
             store,
             journal,
             tools,
+            image_settings: crate::image_settings::ImageSettingsStore::open(&dir)
+                .expect("image settings"),
             tls_pin: None,
             lan_ip: None,
             tailscale_ip: None,

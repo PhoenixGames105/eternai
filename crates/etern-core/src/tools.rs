@@ -323,7 +323,8 @@ pub fn desktop_tools() -> Vec<ToolSpec> {
             description: "Generate an image from a text description using the local Stable Diffusion \
                           server, and save it under images/ in the workspace. Only available while the \
                           desktop image server is reachable. Returns the saved path, which the user can \
-                          open; describe what you made rather than claiming to see it.",
+                          open; describe what you made rather than claiming to see it. User gateway \
+                          settings may override steps and cfg_scale, and may append text to the prompt.",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -332,6 +333,7 @@ pub fn desktop_tools() -> Vec<ToolSpec> {
                     "width": {"type": "integer", "minimum": 64, "maximum": 2048, "description": "Width in pixels (default 512). Smaller is less likely to run out of VRAM."},
                     "height": {"type": "integer", "minimum": 64, "maximum": 2048, "description": "Height in pixels (default 512)."},
                     "steps": {"type": "integer", "minimum": 1, "maximum": 150, "description": "Sampling steps (default 20)."},
+                    "cfg_scale": {"type": "number", "minimum": 0, "maximum": 30, "description": "Classifier-free guidance scale (default 7)."},
                     "seed": {"type": "integer", "minimum": -1, "description": "Seed; -1 or omitted picks a new one each time."}
                 },
                 "required": ["prompt"]
@@ -655,6 +657,7 @@ pub struct ImageRequest {
     pub width: u32,
     pub height: u32,
     pub steps: u32,
+    pub cfg_scale: f32,
     /// `-1` means "pick one", which the backend resolves so the result can
     /// report what actually produced the picture.
     pub seed: i64,
@@ -1230,6 +1233,7 @@ impl ToolRuntime {
            width: args.get("width").and_then(Value::as_u64).unwrap_or(512) as u32,
            height: args.get("height").and_then(Value::as_u64).unwrap_or(512) as u32,
            steps: args.get("steps").and_then(Value::as_u64).unwrap_or(20) as u32,
+           cfg_scale: args.get("cfg_scale").and_then(Value::as_f64).unwrap_or(7.0) as f32,
            seed: args.get("seed").and_then(Value::as_i64).unwrap_or(-1),
        };
 
@@ -1934,6 +1938,15 @@ mod tests {
         }
     }
 
+    struct RecordingGenerator(std::sync::Mutex<Option<ImageRequest>>);
+
+    impl ImageGenerator for RecordingGenerator {
+        fn generate(&self, req: &ImageRequest) -> ImageGenOutcome {
+            *self.0.lock().unwrap() = Some(req.clone());
+            ImageGenOutcome::Unavailable("test".into())
+        }
+    }
+
     fn png_runtime(dir: &Path, outcome: ImageGenOutcome) -> ToolRuntime {
         let sandbox = Sandbox::desktop(dir).unwrap();
         ToolRuntime::new(DeviceProfile::Desktop, sandbox, Arc::new(UnavailableSearcher))
@@ -1978,6 +1991,34 @@ mod tests {
         // The bytes must never be echoed into the transcript.
         assert!(out.content.get("image").is_none());
         assert!(out.content.get("image_base64").is_none());
+    }
+
+    #[test]
+    fn generate_image_passes_cfg_scale_and_steps_to_the_backend() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let generator = Arc::new(RecordingGenerator(std::sync::Mutex::new(None)));
+        let sandbox = Sandbox::desktop(tmp.path()).unwrap();
+        let runtime = ToolRuntime::new(
+            DeviceProfile::Desktop,
+            sandbox,
+            Arc::new(UnavailableSearcher),
+        )
+        .unwrap()
+        .with_generator(generator.clone());
+
+        runtime
+            .execute(
+                tool::GENERATE_IMAGE,
+                &json!({"prompt": "a red fox", "steps": 34, "cfg_scale": 6.5}),
+                "m",
+                "t",
+                0,
+            )
+            .unwrap();
+
+        let request = generator.0.lock().unwrap().clone().unwrap();
+        assert_eq!(request.steps, 34);
+        assert_eq!(request.cfg_scale, 6.5);
     }
 
     #[test]
@@ -2035,6 +2076,12 @@ mod tests {
         assert!(rt
             .validate_call(tool::GENERATE_IMAGE, &json!({"prompt": "x", "steps": 500}))
             .is_err());
+        assert!(rt
+            .validate_call(tool::GENERATE_IMAGE, &json!({"prompt": "x", "cfg_scale": 31}))
+            .is_err());
+        assert!(rt
+            .validate_call(tool::GENERATE_IMAGE, &json!({"prompt": "x", "cfg_scale": 6.5}))
+            .is_ok());
         assert!(rt.validate_call(tool::GENERATE_IMAGE, &json!({"prompt": "x"})).is_ok());
     }
 

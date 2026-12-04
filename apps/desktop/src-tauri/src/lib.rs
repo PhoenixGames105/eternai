@@ -160,6 +160,53 @@ async fn gateway_props(conn: Conn) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn image_settings_get(conn: Conn) -> Result<Value, String> {
+    let response = conn
+        .request(reqwest::Method::GET, "/etern/image-settings")
+        .send()
+        .await
+        .map_err(|e| format!("gateway unreachable: {e}"))?;
+    let status = response.status();
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("bad image settings response: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "{status}: {}",
+            body.pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("gateway rejected image settings request")
+        ));
+    }
+    Ok(body)
+}
+
+#[tauri::command]
+async fn image_settings_set(conn: Conn, settings: Value) -> Result<Value, String> {
+    let response = conn
+        .request(reqwest::Method::PUT, "/etern/image-settings")
+        .json(&settings)
+        .send()
+        .await
+        .map_err(|e| format!("gateway unreachable: {e}"))?;
+    let status = response.status();
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("bad image settings response: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "{status}: {}",
+            body.pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("gateway rejected image settings")
+        ));
+    }
+    Ok(body)
+}
+
+#[tauri::command]
 async fn personality_sync(conn: Conn, value: String, updated_at: i64) -> Result<Value, String> {
     let response = conn
         .request(reqwest::Method::POST, "/etern/personality/sync")
@@ -622,6 +669,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             gateway_health,
             gateway_props,
+            image_settings_get,
+            image_settings_set,
             personality_sync,
             journal_list,
             journal_read,

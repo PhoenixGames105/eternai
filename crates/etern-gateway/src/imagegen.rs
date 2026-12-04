@@ -56,6 +56,7 @@ impl ImageGenerator for SdImageGenerator {
             "width": req.width,
             "height": req.height,
             "steps": req.steps,
+            "cfg_scale": req.cfg_scale,
             "seed": seed,
             // A1111 defaults to 1; sending it explicitly keeps the tool's
             // behaviour independent of whatever the UI was last set to.
@@ -228,6 +229,7 @@ mod tests {
             width: 64,
             height: 64,
             steps: 1,
+            cfg_scale: 7.0,
             seed: -1,
         };
         match gen.generate(&req) {

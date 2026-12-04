@@ -128,6 +128,34 @@
             </select>
           </label>
 
+          <h2 class="mt">Image generator</h2>
+          <p class="hint">
+            These settings are shared by the desktop and paired phone through the gateway.
+            The model can choose steps and CFG scale by default; disable that to use the
+            fixed values below. Appended text is always added to the positive prompt last.
+          </p>
+          <label class="field">
+            <span>Sampling steps (1–150)</span>
+            <input id="set-image-steps" type="number" min="1" max="150" step="1" value="20" />
+          </label>
+          <label class="field">
+            <span>CFG scale (0–30)</span>
+            <input id="set-image-cfg-scale" type="number" min="0" max="30" step="0.1" value="7" />
+          </label>
+          <label class="field">
+            <span>Appended positive-prompt text (for example, a LoRA activation tag)</span>
+            <textarea id="set-image-appended-text" rows="3" maxlength="2000"
+              placeholder="Optional text always added at the end of the positive prompt"></textarea>
+          </label>
+          <label class="row">
+            <input id="set-image-model-decides" type="checkbox" checked />
+            <span>Let the model decide steps and CFG scale</span>
+          </label>
+          <div class="row">
+            <button id="set-image-save">Save image settings</button>
+          </div>
+          <div id="set-image-status" class="status"></div>
+
           <h2 class="mt">Pairing (phone)</h2>
           <p class="hint">
             Generate a one-time code, then scan the QR from the Android app. Choose
