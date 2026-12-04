@@ -13,11 +13,18 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
@@ -46,6 +53,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -55,6 +63,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -173,7 +184,7 @@ fun ChatScreen(vm: ChatViewModel) {
                     StatusChip(ui, wide)
                     if (wide) {
                         TextButton(onClick = { vm.showModelPicker() }, enabled = !ui.busy) {
-                            Text("Model")
+                            Text("Settings")
                         }
                         TextButton(onClick = { vm.syncNow() }, enabled = ui.paired && !ui.busy) {
                             Text("Sync")
@@ -239,12 +250,17 @@ fun ChatScreen(vm: ChatViewModel) {
             val bubbles = ui.bubbles
             // Pictures are fetched lazily and only while online: the transcript
             // stores references, so a bubble needs its bytes fetched once and
-            // then shows them from the cache.
-            LaunchedEffect(bubbles) {
-                vm.loadImages(
-                    texts = bubbles.map { it.text },
-                    extraPaths = bubbles.flatMap { bubble -> bubble.steps.mapNotNull { it.imagePath } },
-                )
+            // then shows them from the cache. Keyed on the referenced paths
+            // rather than the bubble list: streaming rebuilds the list on every
+            // token, and re-running the loader per token would cancel the
+            // in-flight decode and make on-screen images blink out and back.
+            val imagePaths = remember(bubbles) {
+                (bubbles.flatMap { bubble -> ImageRefs.refs(bubble.text) } +
+                    bubbles.flatMap { bubble -> bubble.steps.mapNotNull { it.imagePath } })
+                    .distinct()
+            }
+            LaunchedEffect(imagePaths) {
+                vm.loadImages(imagePaths)
             }
             // The turn's tool group is seeded before the first token so the list never
             // grows mid-turn, which means the bubble that actually grows is the reply
@@ -456,7 +472,7 @@ private fun ServerLogSheet(vm: ChatViewModel) {
 /**
  * Overflow entry point for the secondary actions on a narrow screen.
  *
- * "Model" and "Sync" are used rarely enough that a menu is cheaper than the
+ * "Settings" and "Sync" are used rarely enough that a menu is cheaper than the
  * ~160dp two text buttons would cost on the cover display.
  */
 @Composable
@@ -473,7 +489,7 @@ private fun OverflowMenu(
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             DropdownMenuItem(
-                text = { Text("Model") },
+                text = { Text("Settings") },
                 enabled = modelEnabled,
                 onClick = {
                     open = false
@@ -710,26 +726,45 @@ private fun StatusChip(ui: ChatViewModel.UiState, wide: Boolean) {
  * directory (the path is shown), which keeps a multi-gigabyte transfer out of
  * the app and lets the same file be reused after a reinstall.
  */
+/** Sections of the settings sheet; the menu lists them and each opens its own page. */
+private enum class SettingsSection(val title: String, val summary: String) {
+    EdgeModel(
+        "Edge model",
+        "Installed models, reply length, and thinking",
+    ),
+    DesktopModel(
+        "Desktop model",
+        "Thinking and reasoning effort for the high-power model",
+    ),
+    ImageGenerator(
+        "Image generator",
+        "Steps, CFG scale, and appended prompt text",
+    ),
+    Engine(
+        "Edge engine",
+        "Embedded server, compute backend, and log",
+    ),
+    Personality(
+        "Personality",
+        "Shared style preference for both models",
+    ),
+    Data(
+        "Conversation data",
+        "Clear this phone's context and the desktop's stored turns",
+    ),
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ModelSheet(vm: ChatViewModel) {
     val ui by vm.ui.collectAsStateWithLifecycle()
-    val models = remember(ui.showModels, ui.modelsVersion) { vm.availableModels() }
-    var confirmClear by remember { mutableStateOf(false) }
-    var personalityDraft by remember(ui.personality) { mutableStateOf(ui.personality) }
-    var imageSettingsDraft by remember(ui.imageSettings) { mutableStateOf(ui.imageSettings) }
+    var section by remember { mutableStateOf<SettingsSection?>(null) }
     LaunchedEffect(ui.showModels) {
         if (ui.showModels) {
+            section = null
             vm.refreshPersonality()
             vm.refreshImageSettings()
         }
-    }
-
-    // The model directory is private storage, unreachable for a file manager on
-    // Android 11+, so importing through the system picker is the only way in.
-    // "*/*" because most managers report a GGUF as application/octet-stream at best.
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) vm.importModel(uri)
     }
 
     ModalBottomSheet(onDismissRequest = { vm.hideModelPicker() }) {
@@ -738,334 +773,422 @@ private fun ModelSheet(vm: ChatViewModel) {
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 8.dp),
         ) {
-            Text("Edge model", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "Models live in " + vm.modelsDirectory + ", which only this app can read.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(12.dp))
-
-            val importing = ui.importing
-            if (importing != null) {
-                val fraction = if (importing.totalMb > 0) {
-                    (importing.copiedMb.toFloat() / importing.totalMb.toFloat()).coerceIn(0f, 1f)
-                } else {
-                    0f
+            val current = section
+            if (current == null) {
+                Text("Settings", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(8.dp))
+                SettingsSection.entries.forEach { entry ->
+                    SettingsMenuRow(entry) { section = entry }
                 }
-                LinearProgressIndicator(
-                    progress = { fraction },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "Copying " + importing.name + ": " + importing.copiedMb.toString() + " MB" +
-                        if (importing.totalMb > 0) " of " + importing.totalMb.toString() + " MB" else "",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Spacer(Modifier.height(12.dp))
             } else {
-                OutlinedButton(
-                    onClick = { picker.launch(arrayOf("*/*")) },
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("Import GGUF") }
-                Spacer(Modifier.height(12.dp))
-            }
-
-            if (models.isEmpty()) {
-                Text(
-                    "No models installed. Offline prompts will fail until one is added.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            } else {
-                models.forEach { option ->
-                    val selected = option.path == vm.selectedModelPath
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(option.name, style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                option.sizeMb.toString() + " MB",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        if (selected) {
-                            TextButton(onClick = { vm.hideModelPicker() }) { Text("in use") }
-                        } else {
-                            Button(
-                                onClick = {
-                                    vm.selectModel(option.path)
-                                    vm.hideModelPicker()
-                                },
-                                enabled = !ui.busy,
-                            ) { Text("Use") }
-                        }
-                    }
+                SettingsPageHeader(current.title, onBack = { section = null })
+                when (current) {
+                    SettingsSection.EdgeModel -> EdgeModelSection(vm, ui)
+                    SettingsSection.DesktopModel -> DesktopModelSection(vm, ui)
+                    SettingsSection.ImageGenerator -> ImageGeneratorSection(vm, ui)
+                    SettingsSection.Engine -> EngineSection(vm, ui)
+                    SettingsSection.Personality -> PersonalitySection(vm, ui)
+                    SettingsSection.Data -> DataSection(vm)
                 }
             }
-            Spacer(Modifier.height(16.dp))
-
-            var maxTokens by remember(ui.edgeMaxTokens) {
-                mutableStateOf(ui.edgeMaxTokens.toFloat())
-            }
-            Text(
-                "Maximum reply length: " + maxTokens.toInt() + " tokens",
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            Slider(
-                value = maxTokens,
-                onValueChange = { maxTokens = it },
-                onValueChangeFinished = { vm.setEdgeMaxTokens(maxTokens.toInt()) },
-                valueRange = MIN_EDGE_MAX_TOKENS.toFloat()..MAX_EDGE_MAX_TOKENS.toFloat(),
-                steps = 199,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Text(
-                "The context window limits the actual reply length. Older turns are trimmed first; " +
-                    "if needed, the reply cap is reduced to fit.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(16.dp))
-
-            Text("Image generator", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "Shared with the desktop. The appended text is always added to the end of the positive prompt.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Let the model decide steps and CFG scale", style = MaterialTheme.typography.bodyMedium)
-                    Text(
-                        "When enabled, the model's tool arguments are used. Appended prompt text still applies.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(
-                    checked = imageSettingsDraft.modelDecides,
-                    onCheckedChange = {
-                        imageSettingsDraft = imageSettingsDraft.copy(modelDecides = it)
-                    },
-                )
-            }
-            Text(
-                "Sampling steps: ${imageSettingsDraft.steps}",
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (imageSettingsDraft.modelDecides) {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                } else {
-                    MaterialTheme.colorScheme.onSurface
-                },
-            )
-            Slider(
-                value = imageSettingsDraft.steps.toFloat(),
-                onValueChange = { imageSettingsDraft = imageSettingsDraft.copy(steps = it.toInt()) },
-                valueRange = 1f..150f,
-                enabled = !imageSettingsDraft.modelDecides,
-            )
-            Text(
-                "CFG scale: " + "%.1f".format(imageSettingsDraft.cfgScale),
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (imageSettingsDraft.modelDecides) {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                } else {
-                    MaterialTheme.colorScheme.onSurface
-                },
-            )
-            Slider(
-                value = imageSettingsDraft.cfgScale,
-                onValueChange = { imageSettingsDraft = imageSettingsDraft.copy(cfgScale = it) },
-                valueRange = 0f..30f,
-                enabled = !imageSettingsDraft.modelDecides,
-            )
-            OutlinedTextField(
-                value = imageSettingsDraft.appendedText,
-                onValueChange = { imageSettingsDraft = imageSettingsDraft.copy(appendedText = it.take(2000)) },
-                label = { Text("Appended positive-prompt text") },
-                supportingText = { Text("For example, a LoRA activation tag. Maximum 2000 characters.") },
-                modifier = Modifier.fillMaxWidth(),
-                minLines = 2,
-                maxLines = 4,
-            )
-            OutlinedButton(
-                onClick = { vm.saveImageSettings(imageSettingsDraft) },
-                enabled = !ui.busy,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("Save image generator settings") }
-            ui.imageSettingsStatus?.let {
-                Text(
-                    it,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Spacer(Modifier.height(16.dp))
-
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Think before answering", style = MaterialTheme.typography.bodyMedium)
-                    Text(
-                        "Reasoning models spend minutes writing out their chain of thought " +
-                            "before any answer appears. Turning this off makes them reply " +
-                            "directly. Changing it reloads the model.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                Switch(
-                    checked = ui.edgeThinking,
-                    onCheckedChange = { vm.toggleEdgeThinking() },
-                )
-            }
-            Spacer(Modifier.height(16.dp))
-
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Embedded llama.cpp server", style = MaterialTheme.typography.bodyMedium)
-                    Text(
-                        "Edge prompts are served by the official llama.cpp server running " +
-                            "inside the app. Turning this off falls back to the legacy " +
-                            "built-in engine, which is useful for comparing output quality.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                Switch(
-                    checked = ui.engineIsServer,
-                    onCheckedChange = { vm.toggleEdgeEngine() },
-                )
-            }
-            if (ui.engineIsServer) {
-                Spacer(Modifier.height(8.dp))
-                Text("Compute backend", style = MaterialTheme.typography.bodyMedium)
-                Text(
-                    "CPU is the fastest option measured on this device. The GPU " +
-                        "backends are experimental: on the Fold 5 neither Vulkan nor " +
-                        "OpenCL beat the CPU, and a GPU start that fails falls back " +
-                        "to CPU automatically.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    vm.availableBackends.forEach { backend ->
-                        FilterChip(
-                            selected = ui.edgeBackend == backend,
-                            onClick = { vm.setEdgeBackend(backend) },
-                            label = {
-                                Text(if (backend.isGpu) "${backend.label} (exp)" else backend.label)
-                            },
-                        )
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = { vm.showServerLog() },
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("View server log") }
-            }
-            Spacer(Modifier.height(16.dp))
-            Text("Desktop model", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "Reasoning for the high-power model, sent with each prompt while the " +
-                    "desktop is reachable. Engine default sends nothing and leaves your " +
-                    "llama.cpp launch flags in charge. Models whose template has no " +
-                    "thinking switch ignore both controls.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(8.dp))
-            Text("Thinking", style = MaterialTheme.typography.bodyMedium)
-            Spacer(Modifier.height(4.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                REMOTE_THINKING_OPTIONS.forEach { (value, label) ->
-                    FilterChip(
-                        selected = ui.remoteThinking == value,
-                        onClick = { vm.setRemoteThinking(value) },
-                        label = { Text(label) },
-                    )
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "Reasoning effort",
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (ui.remoteThinking == "off") {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                } else {
-                    MaterialTheme.colorScheme.onSurface
-                },
-            )
-            Spacer(Modifier.height(4.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                REMOTE_EFFORT_OPTIONS.forEach { (value, label) ->
-                    FilterChip(
-                        selected = ui.remoteReasoningEffort == value,
-                        enabled = ui.remoteThinking != "off",
-                        onClick = { vm.setRemoteReasoningEffort(value) },
-                        label = { Text(label) },
-                    )
-                }
-            }
-            Spacer(Modifier.height(16.dp))
-            Text("Shared personality", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "A style preference used by both models. It affects tone only and does not " +
-                    "replace system instructions, change tools, or alter memory rules. " +
-                    "Changes sync when connected; the newest edit is kept.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
-                value = personalityDraft,
-                onValueChange = { value ->
-                    if (value.codePointCount(0, value.length) <= 2000) personalityDraft = value
-                },
-                label = { Text("Personality / style") },
-                placeholder = { Text("For example: warm, curious, and concise") },
-                minLines = 3,
-                maxLines = 5,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(8.dp))
-            Button(
-                onClick = { vm.savePersonality(personalityDraft) },
-                modifier = Modifier.fillMaxWidth(),
-                enabled = !ui.busy,
-            ) { Text("Save personality") }
-            ui.personalitySyncStatus?.let { status ->
-                Spacer(Modifier.height(4.dp))
-                Text(status, style = MaterialTheme.typography.bodySmall)
-            }
-            Spacer(Modifier.height(8.dp))
-            OutlinedButton(
-                onClick = { confirmClear = true },
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("Clear conversation context") }
             Spacer(Modifier.height(16.dp))
         }
+    }
+}
+
+@Composable
+private fun SettingsMenuRow(section: SettingsSection, onClick: () -> Unit) {
+    ListItem(
+        headlineContent = { Text(section.title) },
+        supportingContent = { Text(section.summary) },
+        leadingContent = {
+            val icon = when (section) {
+                SettingsSection.EdgeModel -> Icons.Filled.Memory
+                SettingsSection.DesktopModel -> Icons.Filled.Computer
+                SettingsSection.ImageGenerator -> Icons.Filled.Image
+                SettingsSection.Engine -> Icons.Filled.AutoAwesome
+                SettingsSection.Personality -> Icons.Filled.Psychology
+                SettingsSection.Data -> Icons.Filled.Settings
+            }
+            Icon(icon, contentDescription = null)
+        },
+        trailingContent = {
+            Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null)
+        },
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick),
+    )
+}
+
+@Composable
+private fun SettingsPageHeader(title: String, onBack: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = onBack) {
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+        }
+        Text(title, style = MaterialTheme.typography.titleMedium)
+    }
+    Spacer(Modifier.height(8.dp))
+}
+
+@Composable
+private fun EdgeModelSection(vm: ChatViewModel, ui: ChatViewModel.UiState) {
+    val models = remember(ui.modelsVersion) { vm.availableModels() }
+
+    // The model directory is private storage, unreachable for a file manager on
+    // Android 11+, so importing through the system picker is the only way in.
+    // "*/*" because most managers report a GGUF as application/octet-stream at best.
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.importModel(uri)
+    }
+
+    Column {
+        Text(
+            "Models live in " + vm.modelsDirectory + ", which only this app can read.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(12.dp))
+
+        val importing = ui.importing
+        if (importing != null) {
+            val fraction = if (importing.totalMb > 0) {
+                (importing.copiedMb.toFloat() / importing.totalMb.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            LinearProgressIndicator(
+                progress = { fraction },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Copying " + importing.name + ": " + importing.copiedMb.toString() + " MB" +
+                    if (importing.totalMb > 0) " of " + importing.totalMb.toString() + " MB" else "",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Spacer(Modifier.height(12.dp))
+        } else {
+            OutlinedButton(
+                onClick = { picker.launch(arrayOf("*/*")) },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Import GGUF") }
+            Spacer(Modifier.height(12.dp))
+        }
+
+        if (models.isEmpty()) {
+            Text(
+                "No models installed. Offline prompts will fail until one is added.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        } else {
+            models.forEach { option ->
+                val selected = option.path == vm.selectedModelPath
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(option.name, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            option.sizeMb.toString() + " MB",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (selected) {
+                        Text("in use", style = MaterialTheme.typography.labelLarge)
+                    } else {
+                        Button(
+                            onClick = {
+                                vm.selectModel(option.path)
+                                vm.hideModelPicker()
+                            },
+                            enabled = !ui.busy,
+                        ) { Text("Use") }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+
+        var maxTokens by remember(ui.edgeMaxTokens) {
+            mutableStateOf(ui.edgeMaxTokens.toFloat())
+        }
+        Text(
+            "Maximum reply length: " + maxTokens.toInt() + " tokens",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        Slider(
+            value = maxTokens,
+            onValueChange = { maxTokens = it },
+            onValueChangeFinished = { vm.setEdgeMaxTokens(maxTokens.toInt()) },
+            valueRange = MIN_EDGE_MAX_TOKENS.toFloat()..MAX_EDGE_MAX_TOKENS.toFloat(),
+            steps = 199,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text(
+            "The context window limits the actual reply length. Older turns are trimmed first; " +
+                "if needed, the reply cap is reduced to fit.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(16.dp))
+
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Think before answering", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "Reasoning models spend minutes writing out their chain of thought " +
+                        "before any answer appears. Turning this off makes them reply " +
+                        "directly. Changing it reloads the model.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Switch(
+                checked = ui.edgeThinking,
+                onCheckedChange = { vm.toggleEdgeThinking() },
+            )
+        }
+    }
+}
+
+@Composable
+private fun DesktopModelSection(vm: ChatViewModel, ui: ChatViewModel.UiState) {
+    Column {
+        Text(
+            "Reasoning for the high-power model, sent with each prompt while the " +
+                "desktop is reachable. Engine default sends nothing and leaves your " +
+                "llama.cpp launch flags in charge. Models whose template has no " +
+                "thinking switch ignore both controls.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
+        Text("Thinking", style = MaterialTheme.typography.bodyMedium)
+        Spacer(Modifier.height(4.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            REMOTE_THINKING_OPTIONS.forEach { (value, label) ->
+                FilterChip(
+                    selected = ui.remoteThinking == value,
+                    onClick = { vm.setRemoteThinking(value) },
+                    label = { Text(label) },
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Reasoning effort",
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (ui.remoteThinking == "off") {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+        )
+        Spacer(Modifier.height(4.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            REMOTE_EFFORT_OPTIONS.forEach { (value, label) ->
+                FilterChip(
+                    selected = ui.remoteReasoningEffort == value,
+                    enabled = ui.remoteThinking != "off",
+                    onClick = { vm.setRemoteReasoningEffort(value) },
+                    label = { Text(label) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImageGeneratorSection(vm: ChatViewModel, ui: ChatViewModel.UiState) {
+    var draft by remember(ui.imageSettings) { mutableStateOf(ui.imageSettings) }
+    Column {
+        Text(
+            "Shared with the desktop. The appended text is always added to the end of the positive prompt.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Let the model decide steps and CFG scale", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "When enabled, the model's tool arguments are used. Appended prompt text still applies.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = draft.modelDecides,
+                onCheckedChange = { draft = draft.copy(modelDecides = it) },
+            )
+        }
+        Text(
+            "Sampling steps: ${draft.steps}",
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (draft.modelDecides) {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+        )
+        Slider(
+            value = draft.steps.toFloat(),
+            onValueChange = { draft = draft.copy(steps = it.toInt()) },
+            valueRange = 1f..150f,
+            enabled = !draft.modelDecides,
+        )
+        Text(
+            "CFG scale: " + "%.1f".format(draft.cfgScale),
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (draft.modelDecides) {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+        )
+        Slider(
+            value = draft.cfgScale,
+            onValueChange = { draft = draft.copy(cfgScale = it) },
+            valueRange = 0f..30f,
+            enabled = !draft.modelDecides,
+        )
+        OutlinedTextField(
+            value = draft.appendedText,
+            onValueChange = { draft = draft.copy(appendedText = it.take(2000)) },
+            label = { Text("Appended positive-prompt text") },
+            supportingText = { Text("For example, a LoRA activation tag. Maximum 2000 characters.") },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 2,
+            maxLines = 4,
+        )
+        OutlinedButton(
+            onClick = { vm.saveImageSettings(draft) },
+            enabled = !ui.busy,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Save image generator settings") }
+        ui.imageSettingsStatus?.let {
+            Text(
+                it,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun EngineSection(vm: ChatViewModel, ui: ChatViewModel.UiState) {
+    Column {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Embedded llama.cpp server", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "Edge prompts are served by the official llama.cpp server running " +
+                        "inside the app. Turning this off falls back to the legacy " +
+                        "built-in engine, which is useful for comparing output quality.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Switch(
+                checked = ui.engineIsServer,
+                onCheckedChange = { vm.toggleEdgeEngine() },
+            )
+        }
+        if (ui.engineIsServer) {
+            Spacer(Modifier.height(8.dp))
+            Text("Compute backend", style = MaterialTheme.typography.bodyMedium)
+            Text(
+                "CPU is the fastest option measured on this device. The GPU " +
+                    "backends are experimental: on the Fold 5 neither Vulkan nor " +
+                    "OpenCL beat the CPU, and a GPU start that fails falls back " +
+                    "to CPU automatically.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                vm.availableBackends.forEach { backend ->
+                    FilterChip(
+                        selected = ui.edgeBackend == backend,
+                        onClick = { vm.setEdgeBackend(backend) },
+                        label = {
+                            Text(if (backend.isGpu) "${backend.label} (exp)" else backend.label)
+                        },
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = { vm.showServerLog() },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("View server log") }
+        }
+    }
+}
+
+@Composable
+private fun PersonalitySection(vm: ChatViewModel, ui: ChatViewModel.UiState) {
+    var draft by remember(ui.personality) { mutableStateOf(ui.personality) }
+    Column {
+        Text(
+            "A style preference used by both models. It affects tone only and does not " +
+                "replace system instructions, change tools, or alter memory rules. " +
+                "Changes sync when connected; the newest edit is kept.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = draft,
+            onValueChange = { value ->
+                if (value.codePointCount(0, value.length) <= 2000) draft = value
+            },
+            label = { Text("Personality / style") },
+            placeholder = { Text("For example: warm, curious, and concise") },
+            minLines = 3,
+            maxLines = 5,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(8.dp))
+        Button(
+            onClick = { vm.savePersonality(draft) },
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !ui.busy,
+        ) { Text("Save personality") }
+        ui.personalitySyncStatus?.let { status ->
+            Spacer(Modifier.height(4.dp))
+            Text(status, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun DataSection(vm: ChatViewModel) {
+    var confirmClear by remember { mutableStateOf(false) }
+    Column {
+        OutlinedButton(
+            onClick = { confirmClear = true },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Clear conversation context") }
     }
 
     if (confirmClear) {

@@ -67,6 +67,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val localContext = eternApp.context
     private val imageDiskCache = ImageDiskCache(File(app.filesDir, "image-cache"))
 
+    /** Paths whose decode is in flight, so a re-run never cancels them. */
+    private val imageLoads = mutableSetOf<String>()
+
     private val gatewayEngine: Engine = GatewayEngine(eternApp)
     private val llamaEngine: LlamaEdgeEngine = eternApp.legacyEdgeEngine
     private val serverEngine: ServerEdgeEngine = eternApp.serverEngine
@@ -323,35 +326,46 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
      * transcript scrolled past dozens of times must not re-request a deleted file
      * every pass.
      */
-    fun loadImages(texts: List<String>, extraPaths: List<String> = emptyList()) {
-        val wanted = (texts.flatMap { ImageRefs.refs(it) } + extraPaths)
+    fun loadImages(paths: List<String>) {
+        val wanted = paths
             .filter(ImageRefs::isReference)
             .distinct()
-            .filterNot { _ui.value.images.containsKey(it) }
+            // Paths already being decoded are skipped too: a re-run while a
+            // decode is in flight would cancel it and the image would blink.
+            .filterNot { it in imageLoads || _ui.value.images.containsKey(it) }
         if (wanted.isEmpty()) return
+        imageLoads += wanted
         viewModelScope.launch(Dispatchers.IO) {
-            for (path in wanted) {
-                val diskBytes = try {
-                    imageDiskCache.read(path)
-                } catch (e: Exception) {
-                    android.util.Log.w("ChatViewModel", "could not read cached image $path", e)
-                    null
+            try {
+                for (path in wanted) {
+                    loadOneImage(path)
                 }
-                var bitmap = diskBytes?.let(::decodeBitmap)
-                if (bitmap == null && _ui.value.online) {
-                    val device = prefs.device
-                    val url = device?.let { eternApp.gateway.fetchImage(it, path) }
-                    val bytes = url?.let(::dataUrlBytes)
-                    if (bytes != null) {
-                        cacheImage(path, bytes)
-                        bitmap = decodeBitmap(bytes)
-                    } else {
-                        rememberImage(path, null)
-                    }
-                }
-                if (bitmap != null) rememberImage(path, bitmap)
+            } finally {
+                imageLoads -= wanted
             }
         }
+    }
+
+    private suspend fun loadOneImage(path: String) {
+        val diskBytes = try {
+            imageDiskCache.read(path)
+        } catch (e: Exception) {
+            android.util.Log.w("ChatViewModel", "could not read cached image $path", e)
+            null
+        }
+        var bitmap = diskBytes?.let(::decodeBitmap)
+        if (bitmap == null && _ui.value.online) {
+            val device = prefs.device
+            val url = device?.let { eternApp.gateway.fetchImage(it, path) }
+            val bytes = url?.let(::dataUrlBytes)
+            if (bytes != null) {
+                cacheImage(path, bytes)
+                bitmap = decodeBitmap(bytes)
+            } else {
+                rememberImage(path, null)
+            }
+        }
+        if (bitmap != null) rememberImage(path, bitmap)
     }
 
     private fun cacheImage(path: String, bytes: ByteArray) {

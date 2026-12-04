@@ -41,7 +41,8 @@ PLAN.md          The full design document (architecture, budgets, decisions)
   `generate_image`, assumed at `http://127.0.0.1:7860` unless `--sd=` says otherwise
 - The image generator's sampling steps, CFG scale, and appended prompt suffix are
   configurable in **Settings → Image generator** on desktop or in the Android
-  **Model** sheet. These settings are shared through the gateway.
+  app's **Settings → Image generator** page. These settings are shared through
+  the gateway.
 - (Optional) Vision: if your `llama-server` was started with a multimodal
   projector (`--mmproj`), attached images are sent to it as picture content
 - (Optional) Tailscale — the gateway auto-advertises its Tailscale IP so the
