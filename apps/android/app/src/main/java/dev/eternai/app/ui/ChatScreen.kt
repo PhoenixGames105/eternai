@@ -1704,46 +1704,62 @@ private fun MessageBody(text: String) {
 }
 
 /**
- * A GFM table that fits the bubble: horizontally scrollable, with the header
- * row visually distinct. Cells wrap rather than stretch the row.
+ * A GFM table that fits the bubble: the columns form a real grid, so cells
+ * line up vertically no matter how much each one wraps.
+ *
+ * Each column is its own [Column] of one cell per row inside a [Row] of
+ * equal-weighted wrappers — a per-row layout would let a tall cell in one
+ * row push only that row's cells down and break the alignment the moment
+ * any cell needed two lines. The whole grid scrolls horizontally when it is
+ * wider than the bubble; the first column gets a minimum width so a table of
+ * short values stays readable on the cover display.
  */
 @Composable
 private fun MessageTable(header: List<String>, rows: List<List<String>>) {
-    Column(
+    val gap = 1.dp
+    val surface = MaterialTheme.colorScheme.surface
+    val zebra = MaterialTheme.colorScheme.surfaceContainerLow
+    val headBg = MaterialTheme.colorScheme.surfaceContainerHighest
+
+    // One entry per column: the header cell plus one per row.
+    val columns: List<List<String>> =
+        listOf(header) + rows.map { r -> header.indices.map { c -> r.getOrNull(c).orEmpty() } }
+
+    Row(
         Modifier
             .fillMaxWidth()
             .padding(vertical = 6.dp)
             .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(gap),
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(1.dp)) {
-                header.forEach { cell ->
+        columns.forEachIndexed { colIndex, cells ->
+            Column(
+                Modifier
+                    .widthIn(min = 72.dp)
+                    .weight(1f, fill = false),
+                verticalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                cells.forEachIndexed { rowIndex, cell ->
+                    val isHead = rowIndex == 0
                     Box(
                         Modifier
-                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                            .background(
+                                when {
+                                    isHead -> headBg
+                                    rowIndex % 2 == 0 -> zebra
+                                    else -> surface
+                                },
+                            )
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                     ) {
-                        Text(cell, style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-            }
-            rows.forEachIndexed { rowIndex, row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(1.dp)) {
-                    for (c in header.indices) {
-                        val cell = row.getOrNull(c).orEmpty()
-                        Box(
-                            Modifier
-                                .background(
-                                    if (rowIndex % 2 == 1) {
-                                        MaterialTheme.colorScheme.surfaceContainerLow
-                                    } else {
-                                        MaterialTheme.colorScheme.surface
-                                    },
-                                )
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                        ) {
-                            Text(cell, style = MaterialTheme.typography.bodySmall)
-                        }
+                        Text(
+                            cell,
+                            style = if (isHead) {
+                                MaterialTheme.typography.labelMedium
+                            } else {
+                                MaterialTheme.typography.bodySmall
+                            },
+                        )
                     }
                 }
             }
