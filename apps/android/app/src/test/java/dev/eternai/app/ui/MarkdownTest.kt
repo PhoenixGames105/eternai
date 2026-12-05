@@ -56,6 +56,42 @@ class MarkdownTest {
     }
 
     @Test
+    fun paddedTableAlignsEveryRowToItsWidestCell() {
+        val table = paddedTable(
+            listOf("Name", "Qty"),
+            listOf(
+                listOf("Apples", "3"),
+                listOf("Watermelons", "5"),
+                listOf("", "7"),
+            ),
+        )
+        // Header + 3 rows, every row the same width per column.
+        assertEquals(4, table.rows.size)
+        val nameWidth = table.rows[0][0].length
+        val qtyWidth = table.rows[0][1].length
+        table.rows.forEachIndexed { i, row ->
+            assertEquals("row $i name", nameWidth, row[0].length)
+            assertEquals("row $i qty", qtyWidth, row[1].length)
+        }
+        // Column 0 is sized by "Watermelons"; column 1 by its header.
+        assertEquals("Watermelons".length + TABLE_PAD * 2, nameWidth)
+        assertEquals("Qty".length + TABLE_PAD * 2, qtyWidth)
+        assertTrue(table.rows[1][0].contains("Apples"))
+        assertTrue(table.rows[3][0].isBlank())
+    }
+
+    @Test
+    fun paddedTableWrapsVeryLongCells() {
+        val long = "x".repeat(60)
+        val table = paddedTable(listOf("Col"), listOf(listOf(long)))
+        // 60 chars at a 24-char wrap = 3 lines, none truncated.
+        assertEquals(4, table.rows.size)
+        assertEquals(3, table.rows.drop(1).size)
+        val joined = table.rows.drop(1).joinToString("") { row -> row.joinToString("").trim() }
+        assertEquals(long, joined)
+    }
+
+    @Test
     fun escapedPipeStaysInsideCell() {
         // Built char by char: the escape is a literal backslash + pipe.
         // A backslash-quoted string keeps this exact even on odd editors.
