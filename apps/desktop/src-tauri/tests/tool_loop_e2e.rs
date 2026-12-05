@@ -479,16 +479,18 @@ async fn text_protocol_is_used_when_the_template_cannot_carry_tools() {
     let system = prompts[0]["messages"][0]["content"].as_str().unwrap();
     assert!(system.starts_with("Be brief.\n\n"));
     assert!(system.contains("ETOOL"));
-    let personality = prompts[0]["messages"][1]["content"].as_str().unwrap();
-    assert!(personality.contains("style only"));
-    assert!(personality.contains("\"warm and concise\""));
+    // The personality travels inside the single leading system message; a
+    // second system message is rejected outright by strict templates.
+    assert!(system.contains("style only"));
+    assert!(system.contains("\"warm and concise\""));
+    assert_eq!(prompts[0]["messages"][1]["role"], "user");
 
     // The text protocol has no tool role: the request is the assistant's own
     // text, and the result arrives as a labelled user turn.
     let second = prompts[1]["messages"].as_array().unwrap();
-    assert!(second[3]["content"].as_str().unwrap().contains("ETOOL"));
-    assert_eq!(second[4]["role"], "user");
-    assert!(second[4]["content"]
+    assert!(second[2]["content"].as_str().unwrap().contains("ETOOL"));
+    assert_eq!(second[3]["role"], "user");
+    assert!(second[3]["content"]
         .as_str()
         .unwrap()
         .starts_with("[tool remember result]"));
