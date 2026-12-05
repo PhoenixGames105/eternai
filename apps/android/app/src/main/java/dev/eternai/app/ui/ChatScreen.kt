@@ -59,6 +59,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -1608,11 +1609,10 @@ private fun BubbleRow(
                     modifier = Modifier.widthIn(max = 520.dp).then(menuModifier),
                 ) {
                     Column(Modifier.padding(12.dp)) {
-                        if (prose.isNotEmpty() || bubble.streaming) {
-                            Text(
-                                prose.ifEmpty { if (bubble.streaming) "..." else "" },
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
+                        if (bubble.streaming && prose.isEmpty()) {
+                            Text("...", style = MaterialTheme.typography.bodyMedium)
+                        } else {
+                            MessageBody(prose)
                         }
                         if (refs.isNotEmpty()) {
                             refs.forEach { path ->
@@ -1678,6 +1678,76 @@ private fun BubbleRow(
                 TextButton(onClick = { confirmDelete = false }) { Text("Cancel") }
             },
         )
+    }
+}
+
+/**
+ * One bubble's prose: plain text, or text with GFM tables rendered as real
+ * tables. Only table markup is interpreted (mirrored on desktop); anything
+ * else — including anything inside a fenced code block — is shown verbatim.
+ */
+@Composable
+private fun MessageBody(text: String) {
+    if (!Markdown.mayContainMarkdown(text)) {
+        Text(text, style = MaterialTheme.typography.bodyMedium)
+        return
+    }
+    val segments = remember(text) { Markdown.parse(text) }
+    segments.forEach { segment ->
+        when (segment) {
+            is Segment.Text -> if (segment.text.isNotEmpty()) {
+                Text(segment.text, style = MaterialTheme.typography.bodyMedium)
+            }
+            is Segment.Table -> MessageTable(segment.header, segment.rows)
+        }
+    }
+}
+
+/**
+ * A GFM table that fits the bubble: horizontally scrollable, with the header
+ * row visually distinct. Cells wrap rather than stretch the row.
+ */
+@Composable
+private fun MessageTable(header: List<String>, rows: List<List<String>>) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp)
+            .horizontalScroll(rememberScrollState()),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(1.dp)) {
+                header.forEach { cell ->
+                    Box(
+                        Modifier
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Text(cell, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+            rows.forEachIndexed { rowIndex, row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(1.dp)) {
+                    for (c in header.indices) {
+                        val cell = row.getOrNull(c).orEmpty()
+                        Box(
+                            Modifier
+                                .background(
+                                    if (rowIndex % 2 == 1) {
+                                        MaterialTheme.colorScheme.surfaceContainerLow
+                                    } else {
+                                        MaterialTheme.colorScheme.surface
+                                    },
+                                )
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text(cell, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

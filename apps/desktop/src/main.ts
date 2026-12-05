@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { appendInlineText, buildTable, mayContainMarkdown, parseSegments } from "./markdown";
 
 // ---------------------------------------------------------------------------
 // Connection config (persisted in localStorage; handed to every invoke).
@@ -311,22 +312,37 @@ const imageFailures = new Set<string>();
  */
 function renderMessageText(el: HTMLElement, text: string) {
   IMAGE_REF.lastIndex = 0;
-  if (!IMAGE_REF.test(text)) {
+  const hasImage = IMAGE_REF.test(text);
+  if (!hasImage && !mayContainMarkdown(text)) {
     el.textContent = text;
     return;
   }
+  // Image references may ride inside table cells, so they are resolved per
+  // text segment rather than across the raw reply.
   el.replaceChildren();
-  IMAGE_REF.lastIndex = 0;
-  let last = 0;
-  let match: RegExpExecArray | null;
-  while ((match = IMAGE_REF.exec(text)) !== null) {
-    const before = text.slice(last, match.index).trim();
-    if (before) el.appendChild(document.createTextNode(before));
-    el.appendChild(imageElement(match[1]));
-    last = match.index + match[0].length;
+  appendSegments(el, text);
+}
+
+/** Renders reply text: image references, GFM tables, and inline code. */
+function appendSegments(el: HTMLElement, text: string) {
+  for (const segment of parseSegments(text)) {
+    if (segment.kind === "table") {
+      el.appendChild(buildTable(segment.header, segment.rows));
+      continue;
+    }
+    IMAGE_REF.lastIndex = 0;
+    let last = 0;
+    let match: RegExpExecArray | null;
+    let plainBefore: string | null = null;
+    while ((match = IMAGE_REF.exec(segment.text)) !== null) {
+      plainBefore = segment.text.slice(last, match.index);
+      if (plainBefore) appendInlineText(el, plainBefore);
+      el.appendChild(imageElement(match[1]));
+      last = match.index + match[0].length;
+    }
+    const tail = segment.text.slice(last);
+    if (tail) appendInlineText(el, tail);
   }
-  const after = text.slice(last).trim();
-  if (after) el.appendChild(document.createTextNode(after));
 }
 
 /** One picture inside a bubble, filled in asynchronously. */
