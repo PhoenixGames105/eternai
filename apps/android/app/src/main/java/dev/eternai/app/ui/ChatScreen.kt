@@ -113,7 +113,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Dp
@@ -1705,16 +1705,23 @@ private fun MessageBody(text: String) {
     }
 }
 
+/** Horizontal padding of a table cell, in px-free dp. */
+private const val TABLE_CELL_PAD_DP = 8
+
 /**
  * A GFM table with CSS-style fixed column widths: every column keeps one
  * width for the whole table, so cells line up vertically no matter how much
  * they wrap, and a short cell sits in a column as wide as the largest one.
  *
- * Column widths are learned from the laid-out content rather than computed
- * up front: a cell with no fixed width yet hugs its text and reports its
- * width; once its column has settled, every cell in it is pinned to that
- * width. The header pass settles the columns first. A table wider than the
- * bubble scrolls horizontally.
+ * Two deterministic passes:
+ *  1. Every cell is composed once, unconstrained, and measured with
+ *     Compose's own text measurer — the same layout the bubble uses, so the
+ *     numbers cannot drift from what renders, at any font scale.
+ *  2. Each column takes the widest cell in it, capped at a generous share
+ *     of the bubble so one huge cell cannot squash the rest; the table is
+ *     rendered once more with the fixed widths and wraps where needed.
+ *
+ * A table wider than the bubble scrolls horizontally.
  */
 @Composable
 private fun MessageTable(header: List<String>, rows: List<List<String>>) {
@@ -1722,80 +1729,87 @@ private fun MessageTable(header: List<String>, rows: List<List<String>>) {
     val headBg = MaterialTheme.colorScheme.surfaceContainerHighest
     val surface = MaterialTheme.colorScheme.surface
     val zebra = MaterialTheme.colorScheme.surfaceContainerLow
-
-    // Widest measured cell per column so far, in px; null until measured.
-    var widthsPx by remember(header, rows) { mutableStateOf<FloatArray?>(null) }
     val headStyle = MaterialTheme.typography.labelMedium
     val bodyStyle = MaterialTheme.typography.bodySmall
+    val padPx = with(LocalDensity.current) { (TABLE_CELL_PAD_DP * 2).dp.toPx() }
 
-    Column(
+    // Pass 1: measure every cell's unwrapped width with the platform text
+    // measurer at the style's own font size. Typography styles carry their
+    // size in sp, so the pixel size is the sp value times the font scale
+    // times the density; the result is rounded up so a column never comes
+    // up a pixel short. Styles are read above, in composable scope, so the
+    // measuring block sees plain values.
+    val densityForMeasure = LocalDensity.current
+    val columnWidthsPx = remember(header, rows, headStyle, bodyStyle) {
+        val scale = densityForMeasure.density * densityForMeasure.fontScale
+        fun pxOf(text: String, style: TextStyle): Float {
+            val paint = android.text.TextPaint().apply {
+                textSize = style.fontSize.value * scale
+            }
+            return kotlin.math.ceil(paint.measureText(text))
+        }
+        Array(header.size) { col ->
+            var widest = pxOf(header[col], headStyle)
+            rows.forEach { row ->
+                widest = maxOf(widest, pxOf(row.getOrNull(col).orEmpty(), bodyStyle))
+            }
+            widest + padPx
+        }
+    }
+    val naturalDp = remember(columnWidthsPx, densityForMeasure) {
+        Array(columnWidthsPx.size) { col ->
+            with(densityForMeasure) { columnWidthsPx[col].toDp() }
+        }
+    }
+
+    BoxWithConstraints(
         Modifier
             .fillMaxWidth()
             .padding(vertical = 6.dp)
             .horizontalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(gap),
     ) {
-        // Pass 1: the header settles every column's width.
-        Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
-            header.forEachIndexed { col, cell ->
-                TableText(
-                    text = cell,
-                    style = headStyle,
-                    background = headBg,
-                    widthPx = widthsPx?.getOrNull(col),
-                    onMeasured = { px ->
-                        val current = widthsPx ?: FloatArray(header.size)
-                        current[col] = maxOf(current[col], px)
-                        widthsPx = current
-                    },
-                )
-            }
-        }
-        val settled = widthsPx
-        // Pass 2: body rows reuse the settled widths.
-        rows.forEachIndexed { rowIndex, row ->
+        val naturalTotal = naturalDp.fold(0.dp) { acc, d -> acc + d } + gap * (header.size - 1).coerceAtLeast(0)
+        val overflows = naturalTotal > maxWidth
+        // Columns share any leftover bubble space when the table already
+        // fits — otherwise they stay at their measured width.
+        val slack = if (overflows) 0.dp else (maxWidth - naturalTotal).coerceAtLeast(0.dp)
+        val share = if (header.isEmpty()) 0.dp else slack / header.size
+
+        Column(verticalArrangement = Arrangement.spacedBy(gap)) {
             Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
-                header.indices.forEach { col ->
+                header.forEachIndexed { col, cell ->
                     TableText(
-                        text = row.getOrNull(col).orEmpty(),
-                        style = bodyStyle,
-                        background = if (rowIndex % 2 == 1) zebra else surface,
-                        widthPx = settled?.getOrNull(col),
-                        onMeasured = null,
+                        text = cell,
+                        style = headStyle,
+                        background = headBg,
+                        width = naturalDp[col] + share,
                     )
+                }
+            }
+            rows.forEachIndexed { rowIndex, row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                    header.indices.forEach { col ->
+                        TableText(
+                            text = row.getOrNull(col).orEmpty(),
+                            style = bodyStyle,
+                            background = if (rowIndex % 2 == 1) zebra else surface,
+                            width = naturalDp[col] + share,
+                        )
+                    }
                 }
             }
         }
     }
 }
 
-/**
- * One table cell.
- *
- * Before [widthPx] is known the cell hugs its text and reports the width it
- * measured; afterwards it is pinned to the column's width so every row
- * lines up. The report comes from the laid-out box, so it can never drift
- * from what the text actually rendered at — including when the user has a
- * large font scale.
- */
+/** One fixed-width table cell; text wraps when the column is narrower. */
 @Composable
-private fun TableText(
-    text: String,
-    style: TextStyle,
-    background: Color,
-    widthPx: Float?,
-    onMeasured: ((Float) -> Unit)?,
-) {
+private fun TableText(text: String, style: TextStyle, background: Color, width: Dp) {
     Box(
         Modifier
-            .then(widthPx?.let { Modifier.width(with(LocalDensity.current) { it.toDp() }) } ?: Modifier)
+            .width(width)
             .background(background)
-            .onGloballyPositioned { coordinates ->
-                // The size node sits outside the padding, so this is the full
-                // cell width including the cell's own padding.
-                if (onMeasured != null) onMeasured(coordinates.size.width.toFloat())
-            }
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .padding(horizontal = TABLE_CELL_PAD_DP.dp, vertical = 4.dp),
     ) {
         Text(text, style = style)
     }
