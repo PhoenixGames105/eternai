@@ -1,6 +1,9 @@
 ﻿package dev.eternai.app.viewmodel
 
 import android.app.Application
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
@@ -234,6 +237,18 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val edgeBackend: EdgeBackend = EdgeBackend.Cpu,
         /** Opens the embedded server's log viewer. */
         val showServerLog: Boolean = false,
+        /** Opens the gateway-backed journal browser. */
+        val showJournal: Boolean = false,
+        /** Journal entries newest-first, or null while the first load runs. */
+        val journalFiles: List<JournalFile>? = null,
+        val journalLoading: Boolean = false,
+        /** Name of the entry currently open in the reader, if any. */
+        val journalOpen: String? = null,
+        val journalContent: String? = null,
+        val memoryLoading: Boolean = false,
+        val memorySaving: Boolean = false,
+        /** Approximate token count of the memory file, per the gateway. */
+        val memoryTokens: Int = 0,
         /** Pictures waiting in the composer, oldest first. */
         val attachments: List<Attachment> = emptyList(),
         /** The desktop model can see pictures, so attaching one is offered. */
@@ -366,6 +381,63 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         if (bitmap != null) rememberImage(path, bitmap)
+    }
+
+    /**
+     * Saves a stored picture to the MediaStore gallery.
+     *
+     * The bytes come from the same disk cache the transcript reads, falling
+     * back to the gateway when the cache missed, so an image only ever saves
+     * if the app can still see it somewhere. The uncompressed bytes go in,
+     * not the downsampled display bitmap: the gallery copy should be the
+     * original quality.
+     */
+    fun saveImageToGallery(path: String) {
+        if (!ImageRefs.isReference(path)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            var bytes = runCatching { imageDiskCache.read(path) }.getOrNull()
+            if (bytes == null && _ui.value.online) {
+                val device = prefs.device
+                val url = device?.let { eternApp.gateway.fetchImage(it, path) }
+                bytes = url?.let(::dataUrlBytes)
+            }
+            if (bytes == null) {
+                _ui.update { it.copy(notice = "Could not load $path to save it.") }
+                return@launch
+            }
+            val name = path.substringAfterLast('/')
+            val saved = runCatching {
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name)
+                    put(
+                        android.provider.MediaStore.Images.Media.MIME_TYPE,
+                        if (name.endsWith(".png")) "image/png" else "image/jpeg",
+                    )
+                    put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "Pictures/eternAI")
+                    put(android.provider.MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val resolver = eternApp.contentResolver
+                val uri = resolver.insert(
+                    android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    values,
+                ) ?: error("the gallery refused the insert")
+                resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error("no output stream")
+                values.clear()
+                values.put(android.provider.MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                uri
+            }
+            saved.fold(
+                onSuccess = { uri ->
+                    _ui.update {
+                        it.copy(notice = "Saved to Pictures/eternAI: " + uri.lastPathSegment)
+                    }
+                },
+                onFailure = { e ->
+                    _ui.update { it.copy(notice = "Could not save the picture: ${e.message}") }
+                },
+            )
+        }
     }
 
     private fun cacheImage(path: String, bytes: ByteArray) {
@@ -977,6 +1049,170 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             serverEngine.unload()
             val name = if (useServer) "llama-server (embedded)" else "legacy JNI engine"
             _ui.update { it.copy(notice = "edge engine set to $name") }
+        }
+    }
+
+    // ---- journal browsing (gateway-backed) ----------------------------------
+
+    /** One entry in the desktop's Journal folder. */
+    data class JournalFile(val name: String, val kind: String, val sizeBytes: Long)
+
+    /** Entry point from the settings menu; refreshes and opens the browser. */
+    fun showJournal() {
+        _ui.update { it.copy(showJournal = true, notice = null) }
+        refreshJournal()
+    }
+
+    fun hideJournal() = _ui.update { it.copy(showJournal = false, journalOpen = null) }
+
+    fun refreshJournal() {
+        val device = prefs.device ?: return
+        _ui.update { it.copy(journalLoading = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { eternApp.gateway.getJournal(device) }
+                .onSuccess { raw ->
+                    val list = mutableListOf<JournalFile>()
+                    val files = org.json.JSONObject(raw).optJSONArray("files")
+                    if (files != null) {
+                        for (i in 0 until files.length()) {
+                            val f = files.getJSONObject(i)
+                            list += JournalFile(
+                                name = f.optString("name"),
+                                kind = f.optString("kind"),
+                                sizeBytes = f.optLong("size_bytes"),
+                            )
+                        }
+                    }
+                    _ui.update { it.copy(journalLoading = false, journalFiles = list) }
+                }
+                .onFailure { e ->
+                    _ui.update {
+                        it.copy(
+                            journalLoading = false,
+                            notice = "Could not load the journal: ${e.message}",
+                        )
+                    }
+                }
+        }
+    }
+
+    /** Opens one journal entry for reading; null content means the read failed. */
+    fun openJournalEntry(name: String) {
+        val device = prefs.device ?: return
+        _ui.update { it.copy(journalOpen = name, journalContent = "…") }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { eternApp.gateway.getJournalEntry(device, name) }
+                .onSuccess {
+                    val content = org.json.JSONObject(it).optString("content")
+                    _ui.update { state ->
+                        if (state.journalOpen == name) state.copy(journalContent = content) else state
+                    }
+                }
+                .onFailure { e ->
+                    _ui.update { state ->
+                        if (state.journalOpen == name) {
+                            state.copy(journalContent = "Could not read: ${e.message}")
+                        } else {
+                            state
+                        }
+                    }
+                }
+        }
+    }
+
+    fun deleteJournalEntry(name: String) {
+        val device = prefs.device ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { eternApp.gateway.deleteJournalEntry(device, name) }
+                .onSuccess {
+                    _ui.update {
+                        it.copy(
+                            journalFiles = it.journalFiles?.filterNot { f -> f.name == name },
+                            journalOpen = if (it.journalOpen == name) null else it.journalOpen,
+                            journalContent = if (it.journalOpen == name) null else it.journalContent,
+                            notice = "Deleted $name.",
+                        )
+                    }
+                }
+                .onFailure { e ->
+                    _ui.update { it.copy(notice = "Could not delete $name: ${e.message}") }
+                }
+        }
+    }
+
+    // ---- memory editor (shared MEMORY.md) ------------------------------------
+
+    fun refreshMemory() {
+        val device = prefs.device ?: return
+        _ui.update { it.copy(memoryLoading = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { eternApp.gateway.getMemory(device) }
+                .onSuccess {
+                    val obj = org.json.JSONObject(it)
+                    memoryDraft = obj.optString("content")
+                    _ui.update {
+                        it.copy(memoryLoading = false, memoryTokens = obj.optInt("tokens"))
+                    }
+                }
+                .onFailure { e ->
+                    _ui.update {
+                        state ->
+                        state.copy(
+                            memoryLoading = false,
+                            notice = "Could not load memory: ${e.message}",
+                        )
+                    }
+                }
+        }
+    }
+
+    fun saveMemory(content: String) {
+        val device = prefs.device ?: return
+        _ui.update { it.copy(memorySaving = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { eternApp.gateway.putMemory(device, content) }
+                .onSuccess {
+                    val obj = org.json.JSONObject(it)
+                    memoryDraft = obj.optString("content")
+                    _ui.update {
+                        it.copy(
+                            memorySaving = false,
+                            memoryTokens = obj.optInt("tokens"),
+                            notice = "Memory saved. The previous version is backed up.",
+                        )
+                    }
+                }
+                .onFailure { e ->
+                    _ui.update {
+                        state ->
+                        state.copy(
+                            memorySaving = false,
+                            notice = "Could not save memory: ${e.message}",
+                        )
+                    }
+                }
+        }
+    }
+
+    /**
+     * User's working copy of MEMORY.md, separate from the loaded value so
+     * typing never races a slow read. Seeded by [refreshMemory].
+     */
+    var memoryDraft by mutableStateOf("")
+        internal set
+
+    /** Saves the working copy; a no-op when nothing has been loaded yet. */
+    fun commitMemory() {
+        if (_ui.value.memoryLoading) return
+        saveMemory(memoryDraft)
+    }
+
+    /** Taps of an entry toggle its inline reader; another entry replaces it. */
+    fun toggleJournalEntry(name: String) {
+        if (_ui.value.journalOpen == name) {
+            _ui.update { it.copy(journalOpen = null, journalContent = null) }
+        } else {
+            openJournalEntry(name)
         }
     }
 

@@ -156,6 +156,42 @@
           </div>
           <div id="set-image-status" class="status"></div>
 
+          <h2 class="mt">Memory</h2>
+          <p class="hint">
+            The companion's long-term memory file (MEMORY.md). The model appends
+            to it with its <code>remember</code> tool; you can edit it directly
+            here. Saves keep a dated backup of the previous version and are
+            capped, like everything the model writes.
+          </p>
+          <label class="field">
+            <span>MEMORY.md</span>
+            <textarea id="set-memory" rows="8" maxlength="65536"
+              placeholder="Loading memory…"></textarea>
+          </label>
+          <div class="row">
+            <button id="set-memory-reload" class="ghost">Reload</button>
+            <button id="set-memory-save">Save memory</button>
+            <span id="set-memory-tokens" class="hint"></span>
+          </div>
+          <div id="set-memory-status" class="status"></div>
+
+          <h2 class="mt">Desktop context size</h2>
+          <p class="hint">
+            Caps how much conversation the app resends with each prompt, so a
+            long session cannot outrun the server's window. The engine's own
+            <code>-c</code> launch setting still applies; keep this at or below
+            it. Roughly 4 characters of text count as one token.
+          </p>
+          <label class="field">
+            <span>Context window</span>
+            <input id="set-context-size" type="range" min="8192" max="262144" step="8192" />
+            <span id="set-context-size-label" class="hint"></span>
+          </label>
+          <div class="row">
+            <button id="set-context-size-save">Save context size</button>
+          </div>
+          <div id="set-context-size-status" class="status"></div>
+
           <h2 class="mt">Pairing (phone)</h2>
           <p class="hint">
             Generate a one-time code, then scan the QR from the Android app. Choose

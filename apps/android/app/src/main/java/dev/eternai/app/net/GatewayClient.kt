@@ -184,6 +184,38 @@ class GatewayClient(private val prefs: Prefs) {
     fun putImageSettings(device: DeviceIdentity, bodyJson: String): String =
         put("/etern/image-settings", device, bodyJson)
 
+    // -- memory editor ---------------------------------------------------------
+
+    /** `MEMORY.md` and its token count. */
+    fun getMemory(device: DeviceIdentity): String = get("/etern/memory", device)
+
+    /** Rewrites `MEMORY.md`; the gateway backs the previous version up. */
+    fun putMemory(device: DeviceIdentity, content: String): String =
+        put("/etern/memory", device, JSONObject().put("content", content).toString())
+
+    // -- journal browsing ------------------------------------------------------
+
+    fun getJournal(device: DeviceIdentity): String = get("/etern/journal", device)
+
+    fun getJournalEntry(device: DeviceIdentity, name: String): String =
+        get("/etern/journal/" + java.net.URLEncoder.encode(name, "UTF-8"), device)
+
+    /**
+     * Deletes one journal entry. OkHttp has no `delete(String)` for OkHttp's
+     * request convention, so the body-less DELETE is built explicitly.
+     */
+    fun deleteJournalEntry(device: DeviceIdentity, name: String) {
+        val (_, c) = client()
+        execute(
+            c,
+            Request.Builder()
+                .url(baseUrl() + "/etern/journal/" + java.net.URLEncoder.encode(name, "UTF-8"))
+                .header("authorization", "Bearer ${device.token}")
+                .delete()
+                .build(),
+        )
+    }
+
     /**
      * The tool definitions the desktop advertises for proxy execution.
      *

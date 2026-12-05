@@ -21,6 +21,10 @@ import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Book
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Psychology
@@ -296,6 +300,7 @@ fun ChatScreen(vm: ChatViewModel) {
                                 bubble,
                                 images = ui.images,
                                 onDelete = { vm.deleteBubble(bubble.id) },
+                                onSaveImage = { vm.saveImageToGallery(it) },
                             )
                         }
                         // The turn's tool group is seeded before the first token so the
@@ -410,6 +415,10 @@ fun ChatScreen(vm: ChatViewModel) {
 
         if (ui.showServerLog) {
             ServerLogSheet(vm)
+        }
+
+        if (ui.showJournal) {
+            JournalSheet(vm)
         }
     }
 }
@@ -748,6 +757,14 @@ private enum class SettingsSection(val title: String, val summary: String) {
         "Personality",
         "Shared style preference for both models",
     ),
+    Memory(
+        "Memory",
+        "Read and edit the companion's MEMORY.md",
+    ),
+    Journal(
+        "Journal",
+        "Browse, read, and delete the desktop's daily summaries",
+    ),
     Data(
         "Conversation data",
         "Clear this phone's context and the desktop's stored turns",
@@ -778,7 +795,18 @@ private fun ModelSheet(vm: ChatViewModel) {
                 Text("Settings", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(8.dp))
                 SettingsSection.entries.forEach { entry ->
-                    SettingsMenuRow(entry) { section = entry }
+                    SettingsMenuRow(entry) {
+                        if (entry == SettingsSection.Journal) {
+                            // The journal is a whole browsing surface, not a
+                            // settings page: it replaces the settings sheet
+                            // rather than nesting inside it, so a dismiss or
+                            // the back arrow lands on the menu.
+                            vm.hideModelPicker()
+                            vm.showJournal()
+                        } else {
+                            section = entry
+                        }
+                    }
                 }
             } else {
                 SettingsPageHeader(current.title, onBack = { section = null })
@@ -788,7 +816,9 @@ private fun ModelSheet(vm: ChatViewModel) {
                     SettingsSection.ImageGenerator -> ImageGeneratorSection(vm, ui)
                     SettingsSection.Engine -> EngineSection(vm, ui)
                     SettingsSection.Personality -> PersonalitySection(vm, ui)
+                    SettingsSection.Memory -> MemorySection(vm, ui)
                     SettingsSection.Data -> DataSection(vm)
+                    SettingsSection.Journal -> {}
                 }
             }
             Spacer(Modifier.height(16.dp))
@@ -808,6 +838,8 @@ private fun SettingsMenuRow(section: SettingsSection, onClick: () -> Unit) {
                 SettingsSection.ImageGenerator -> Icons.Filled.Image
                 SettingsSection.Engine -> Icons.Filled.AutoAwesome
                 SettingsSection.Personality -> Icons.Filled.Psychology
+                SettingsSection.Memory -> Icons.Filled.MenuBook
+                SettingsSection.Journal -> Icons.Filled.Book
                 SettingsSection.Data -> Icons.Filled.Settings
             }
             Icon(icon, contentDescription = null)
@@ -1182,6 +1214,163 @@ private fun PersonalitySection(vm: ChatViewModel, ui: ChatViewModel.UiState) {
 }
 
 @Composable
+private fun MemorySection(vm: ChatViewModel, ui: ChatViewModel.UiState) {
+    LaunchedEffect(Unit) { vm.refreshMemory() }
+    Column {
+        Text(
+            "The companion's long-term memory file (MEMORY.md). The model " +
+                "appends facts with its remember tool; you can edit it here. " +
+                "Saves keep a dated backup of the previous version and are " +
+                "capped, like everything the model writes.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = vm.memoryDraft,
+            onValueChange = { vm.memoryDraft = it },
+            label = { Text("MEMORY.md" + if (ui.memoryTokens > 0) " (~${ui.memoryTokens} tokens)" else "") },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 6,
+            maxLines = 12,
+            enabled = !ui.memorySaving,
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { vm.refreshMemory() },
+                enabled = ui.paired && !ui.memorySaving && !ui.memoryLoading,
+            ) { Text("Reload") }
+            Button(
+                onClick = { vm.commitMemory() },
+                enabled = ui.paired && !ui.memorySaving && !ui.memoryLoading,
+            ) {
+                Text(if (ui.memorySaving) "Saving…" else "Save memory")
+            }
+        }
+    }
+}
+
+/**
+ * Browses the desktop's Journal folder: entries newest-first, tap to read,
+ * long-press or the trash icon to delete (with confirmation).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun JournalSheet(vm: ChatViewModel) {
+    val ui by vm.ui.collectAsStateWithLifecycle()
+    var confirmDelete by remember { mutableStateOf<String?>(null) }
+
+    ModalBottomSheet(onDismissRequest = { vm.hideJournal() }) {
+        Column(
+            Modifier
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                // Back returns to the settings menu, which replaced this sheet.
+                IconButton(onClick = { vm.hideJournal(); vm.showModelPicker() }) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                }
+                Text("Journal", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                TextButton(onClick = { vm.refreshJournal() }) { Text("Refresh") }
+            }
+            val files = ui.journalFiles
+            when {
+                ui.journalLoading && files == null -> {
+                    Spacer(Modifier.height(8.dp))
+                    Text("Loading entries…", style = MaterialTheme.typography.bodySmall)
+                }
+                files == null -> Text(
+                    "Pair with the desktop gateway to browse the journal.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                files.isEmpty() -> Text(
+                    "No journal entries yet.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                else -> files.forEach { file ->
+                    val open = ui.journalOpen == file.name
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { vm.toggleJournalEntry(file.name) },
+                        ) {
+                            Text(
+                                file.name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (open) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                            )
+                            Text(
+                                file.kind + " · " + file.sizeBytes.toString() + " B",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        IconButton(onClick = { confirmDelete = file.name }) {
+                            Icon(
+                                Icons.Filled.Delete,
+                                contentDescription = "Delete " + file.name,
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                    if (open) {
+                        Card(
+                            shape = RoundedCornerShape(10.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 8.dp),
+                        ) {
+                            Text(
+                                ui.journalContent ?: "…",
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+
+    val doomed = confirmDelete
+    if (doomed != null) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = null },
+            title = { Text("Delete $doomed?") },
+            text = { Text("This permanently deletes the entry from the desktop's Journal folder. Journal entries already summarised into memory are not affected.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDelete = null
+                        vm.deleteJournalEntry(doomed)
+                    },
+                ) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDelete = null }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+@Composable
 private fun DataSection(vm: ChatViewModel) {
     var confirmClear by remember { mutableStateOf(false) }
     Column {
@@ -1249,6 +1438,7 @@ private fun ToolGroupCard(
     images: Map<String, android.graphics.Bitmap?>,
     onZoom: (String) -> Unit,
     onLongPress: () -> Unit,
+    onSaveImage: (String) -> Unit,
 ) {
     var expanded by rememberSaveable(bubble.id) { mutableStateOf(false) }
     val count = bubble.steps.size
@@ -1323,7 +1513,7 @@ private fun ToolGroupCard(
                 }
             }
             bubble.steps.mapNotNull { it.imagePath }.distinct().forEach { path ->
-                MessageImage(path, images[path], onZoom = { onZoom(path) })
+                MessageImage(path, images[path], onZoom = { onZoom(path) }, onSave = { onSaveImage(path) })
             }
         }
     }
@@ -1334,6 +1524,7 @@ private fun BubbleRow(
     bubble: ChatViewModel.Bubble,
     images: Map<String, android.graphics.Bitmap?>,
     onDelete: () -> Unit,
+    onSaveImage: (String) -> Unit,
 ) {
     // Long-press opens a small menu. Copy alone used to be the whole gesture, but
     // deleting a message the model keeps re-reading needs an escape hatch that is
@@ -1372,6 +1563,7 @@ private fun BubbleRow(
                     images = images,
                     onZoom = { zoomed = it },
                     onLongPress = { if (deletable) menuOpen = true },
+                    onSaveImage = onSaveImage,
                 )
             } else {
                 Card(
@@ -1394,7 +1586,12 @@ private fun BubbleRow(
                         }
                         if (refs.isNotEmpty()) {
                             refs.forEach { path ->
-                                MessageImage(path, images[path], onZoom = { zoomed = path })
+                                MessageImage(
+                                    path,
+                                    images[path],
+                                    onZoom = { zoomed = path },
+                                    onSave = { onSaveImage(path) },
+                                )
                             }
                         }
                     }
@@ -1461,7 +1658,12 @@ private fun BubbleRow(
  * the reference as text, which is exactly what the model is shown in that case.
  */
 @Composable
-private fun MessageImage(path: String, bitmap: android.graphics.Bitmap?, onZoom: () -> Unit) {
+private fun MessageImage(
+    path: String,
+    bitmap: android.graphics.Bitmap?,
+    onZoom: () -> Unit,
+    onSave: (() -> Unit)? = null,
+) {
     if (bitmap == null) {
         Text(
             path,
@@ -1470,17 +1672,32 @@ private fun MessageImage(path: String, bitmap: android.graphics.Bitmap?, onZoom:
         )
         return
     }
-    Image(
-        bitmap = bitmap.asImageBitmap(),
-        contentDescription = path,
-        contentScale = ContentScale.Fit,
-        modifier = Modifier
-            .padding(top = 6.dp)
-            .widthIn(max = 260.dp)
-            .heightIn(max = 260.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .pointerInput(path) { detectTapGestures(onTap = { onZoom() }) },
-    )
+    Column(Modifier.padding(top = 6.dp)) {
+        Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = path,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .widthIn(max = 260.dp)
+                .heightIn(max = 260.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .pointerInput(path) { detectTapGestures(onTap = { onZoom() }) },
+        )
+        if (onSave != null) {
+            TextButton(
+                onClick = onSave,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+            ) {
+                Icon(
+                    Icons.Filled.Download,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text("Save", style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
 }
 
 /** Tap a picture to see it full width; tap again, or outside, to close. */

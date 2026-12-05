@@ -226,7 +226,8 @@ tabs.forEach((tab) =>
     if (name === "settings") {
       refreshDevices();
       void refreshPersonalityFromGateway();
-        void refreshImageSettings();
+      void refreshImageSettings();
+      void refreshMemory();
     }
   }),
 );
@@ -355,7 +356,7 @@ function imageElement(path: string): HTMLElement {
   return wrap;
 }
 
-function picture(dataUrl: string, path: string): HTMLImageElement {
+function picture(dataUrl: string, path: string): HTMLElement {
   const img = document.createElement("img");
   img.src = dataUrl;
   img.alt = path;
@@ -363,7 +364,30 @@ function picture(dataUrl: string, path: string): HTMLImageElement {
   // Toggling a class is enough for a lightbox and needs no window creation,
   // which a locked-down Tauri webview would refuse.
   img.addEventListener("click", () => img.classList.toggle("zoomed"));
-  return img;
+
+  // Saving a copy: a data:-URL download needs a real anchor in the page, so
+  // the picture lives in a small figure with its own Save button.
+  const figure = document.createElement("figure");
+  figure.className = "msg-figure";
+  figure.appendChild(img);
+  const save = document.createElement("button");
+  save.className = "ghost img-save";
+  save.textContent = "Save";
+  save.title = "Save a copy to your computer";
+  save.addEventListener("click", async () => {
+    try {
+      save.textContent = "Saving…";
+      await invoke("image_save", { conn, path, dataUrl });
+      save.textContent = "Saved ✓";
+      setTimeout(() => (save.textContent = "Save"), 2000);
+    } catch (err) {
+      save.textContent = "Failed";
+      save.title = String(err);
+      setTimeout(() => (save.textContent = "Save"), 2000);
+    }
+  });
+  figure.appendChild(save);
+  return figure;
 }
 
 function addBubble(cls: string, text: string): HTMLElement {
@@ -635,7 +659,9 @@ async function sendChat(text: string) {
       conn,
       req: {
         id,
-        messages: history,
+        // The context cap trims what is *sent*; `history` keeps everything so
+        // raising the cap later is not a losing change.
+        messages: trimHistoryToTokens(history, storedContextSize() || 262144),
         personality: activePersonality,
         thinking: thinking.mode === "" ? null : thinking.mode === "on",
         reasoning_effort: thinking.mode === "off" ? null : thinking.effort || null,
@@ -788,6 +814,9 @@ const journalList = document.getElementById("journal-list") as HTMLUListElement;
 const readerTitle = document.getElementById("journal-reader-title")!;
 const readerBody = document.getElementById("journal-reader-body")!;
 
+/** Name of the entry currently shown in the reader, so a delete can clear it. */
+let currentJournal: string | null = null;
+
 document.getElementById("journal-refresh")!.addEventListener("click", refreshJournal);
 
 async function refreshJournal() {
@@ -824,6 +853,26 @@ async function refreshJournal() {
         li.classList.add("selected");
         openJournal(f.name);
       });
+      const del = document.createElement("button");
+      del.className = "ghost j-delete";
+      del.textContent = "Delete";
+      del.title = "Delete this journal entry permanently";
+      del.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        if (!confirm(`Delete ${f.name}? This cannot be undone.`)) return;
+        try {
+          await invoke("journal_delete", { conn, name: f.name });
+          li.remove();
+          if (currentJournal === f.name) {
+            currentJournal = null;
+            readerTitle.textContent = "Select an entry";
+            readerBody.textContent = "";
+          }
+        } catch (err) {
+          alert(`Deleting ${f.name} failed: ${String(err)}`);
+        }
+      });
+      li.appendChild(del);
       journalList.appendChild(li);
     });
   } catch (err) {
@@ -834,6 +883,7 @@ async function refreshJournal() {
 }
 
 async function openJournal(name: string) {
+  currentJournal = name;
   readerTitle.textContent = name;
   readerBody.textContent = "…";
   try {
@@ -897,6 +947,103 @@ document.getElementById("set-personality-save")!.addEventListener("click", async
     setPersonalityStatus.className = "status err";
     setPersonalityStatus.textContent = `Saved locally; sync pending: ${String(err)}`;
   }
+});
+
+// -- memory editor ------------------------------------------------------------
+
+const setMemory = document.getElementById("set-memory") as HTMLTextAreaElement;
+const setMemoryStatus = document.getElementById("set-memory-status")!;
+const setMemoryTokens = document.getElementById("set-memory-tokens")!;
+
+async function refreshMemory() {
+  setMemoryStatus.className = "status";
+  setMemoryStatus.textContent = "Loading memory…";
+  try {
+    const res = (await invoke("memory_get", { conn })) as {
+      content?: string;
+      tokens?: number;
+    };
+    setMemory.value = res.content ?? "";
+    setMemoryTokens.textContent = typeof res.tokens === "number" ? `~${res.tokens} tokens` : "";
+    setMemoryStatus.className = "status ok";
+    setMemoryStatus.textContent = "Memory loaded.";
+  } catch (err) {
+    setMemoryStatus.className = "status err";
+    setMemoryStatus.textContent = String(err);
+  }
+}
+
+document.getElementById("set-memory-reload")!.addEventListener("click", refreshMemory);
+
+document.getElementById("set-memory-save")!.addEventListener("click", async () => {
+  setMemoryStatus.className = "status";
+  setMemoryStatus.textContent = "Saving…";
+  try {
+    const res = (await invoke("memory_set", { conn, content: setMemory.value })) as {
+      tokens?: number;
+      backup?: string;
+    };
+    setMemoryTokens.textContent = typeof res.tokens === "number" ? `~${res.tokens} tokens` : "";
+    setMemoryStatus.className = "status ok";
+    // A backup only exists once there was a previous version to keep.
+    const backedUp = res.backup && !res.backup.endsWith("MEMORY.md");
+    setMemoryStatus.textContent = backedUp
+      ? `Memory saved. Previous version kept as ${res.backup}.`
+      : "Memory saved.";
+  } catch (err) {
+    setMemoryStatus.className = "status err";
+    setMemoryStatus.textContent = String(err);
+  }
+});
+
+// -- desktop context size -----------------------------------------------------
+
+const setContextSize = document.getElementById("set-context-size") as HTMLInputElement;
+const setContextSizeLabel = document.getElementById("set-context-size-label")!;
+const setContextSizeStatus = document.getElementById("set-context-size-status")!;
+
+function contextLabel(tokens: number): string {
+  return tokens >= 1024 ? `${Math.round(tokens / 1024)}k tokens` : String(tokens);
+}
+
+const CONTEXT_SIZE_KEY = "etern.contextSize";
+
+function storedContextSize(): number {
+  const raw = Number(localStorage.getItem(CONTEXT_SIZE_KEY));
+  return Number.isFinite(raw) && raw >= 8192 && raw <= 262144 ? raw : 0;
+}
+
+/**
+ * Drops the oldest exchanges until the pending window fits the context cap.
+ *
+ * A rough char/4 token estimate is enough to keep a long session from
+ * outrunning the server's window; the visible transcript keeps everything.
+ * Returns the kept messages, always keeping the newest user message.
+ */
+function trimHistoryToTokens(
+  messages: ChatMessage[],
+  capTokens: number,
+): ChatMessage[] {
+  const estimateChars = capTokens * 4;
+  let chars = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    chars += messages[i].content.length;
+    if (chars > estimateChars) return messages.slice(i + 1);
+  }
+  return [...messages];
+}
+
+setContextSize.value = String(storedContextSize() || 262144);
+setContextSizeLabel.textContent = contextLabel(Number(setContextSize.value));
+setContextSize.addEventListener("input", () => {
+  setContextSizeLabel.textContent = contextLabel(Number(setContextSize.value));
+});
+
+document.getElementById("set-context-size-save")!.addEventListener("click", () => {
+  const tokens = Number(setContextSize.value);
+  localStorage.setItem(CONTEXT_SIZE_KEY, String(tokens));
+  setContextSizeStatus.className = "status ok";
+  setContextSizeStatus.textContent = `Context capped at ${contextLabel(tokens)} for new prompts.`;
 });
 
 const setThinking = document.getElementById("set-thinking") as HTMLSelectElement | null;

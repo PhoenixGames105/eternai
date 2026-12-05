@@ -49,6 +49,22 @@ PLAN.md          The full design document (architecture, budgets, decisions)
   phone can pair over the tailnet when off the home network
 - Android: JDK 17+, Android SDK, NDK (for the native llama.cpp build)
 
+## Features
+
+- **Images both ways:** attach pictures to prompts (vision-aware when the engine
+  has a projector); the model can generate pictures with the `generate_image`
+  tool. Every image in a transcript has a **Save** control — a file dialog on
+  desktop, the `Pictures/eternAI` gallery folder on Android.
+- **Journal:** daily (and sync) summaries live as text files in `Journal/`.
+  Browse, read, and delete them from the desktop **Journal** tab or the Android
+  app's **Settings → Journal**.
+- **Memory editor:** `memory/MEMORY.md` — the companion's long-term memory — is
+  readable and editable in the desktop **Settings → Memory** section and the
+  Android app's **Settings → Memory** page. Saves keep a dated backup.
+- **Desktop context cap:** **Settings → Desktop context size** limits how much
+  conversation the app resends per prompt (8k–256k), so a long session cannot
+  outrun the server's window.
+
 ## Build & run (desktop)
 
 ```bat

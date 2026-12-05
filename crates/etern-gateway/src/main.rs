@@ -17,6 +17,8 @@
 //!   GET  /etern/sync/window      proposes the edge window from desktop state
 //!   GET  /etern/sync/transcript  returns a device-scoped chat transcript
 //!   POST /etern/memory/sync      merges the edge and desktop MEMORY.md files
+//!   GET  /etern/memory           reads MEMORY.md and its token count
+//!   PUT  /etern/memory           rewrites MEMORY.md (backs up first)
 //!   POST /etern/personality/sync reconciles the shared model style preference
 //!   GET  /etern/search           full-text search over stored conversation
 //!   GET  /etern/tools            tool definitions for this device profile
@@ -27,6 +29,7 @@
 //!   GET  /etern/devices          device registry (owner only)
 //!   POST /etern/devices/{id}/revoke  kill a device token (owner only)
 //!   GET  /etern/journal/{name}   read one journal digest file
+//!   DELETE /etern/journal/{name} delete one journal digest file
 //!
 //! Everything except `/health` requires a bearer token when one is configured.
 
@@ -40,6 +43,7 @@ mod imagegen;
 mod image_settings;
 mod journal;
 mod journal_api;
+mod memory_api;
 mod props;
 mod proxy;
 mod pairing_api;
@@ -270,6 +274,7 @@ fn build_router(state: Arc<AppState>) -> Router {
             get(handle_image_settings).put(handle_set_image_settings),
         )
         .merge(journal_api::routes())
+        .merge(memory_api::routes())
         .merge(sync_api::routes())
         .merge(turns_api::routes())
         .merge(pairing_api::routes())

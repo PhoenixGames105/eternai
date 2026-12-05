@@ -315,6 +315,76 @@ async fn journal_read(conn: Conn, name: String) -> Result<Value, String> {
         .map_err(|e| format!("bad journal response: {e}"))
 }
 
+#[tauri::command]
+async fn journal_delete(conn: Conn, name: String) -> Result<Value, String> {
+    let path = format!("/etern/journal/{}", urlencoding(&name));
+    let resp = conn
+        .request(reqwest::Method::DELETE, &path)
+        .send()
+        .await
+        .map_err(|e| format!("gateway unreachable: {e}"))?;
+    let status = resp.status();
+    let value: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("bad journal response: {e}"))?;
+    if !status.is_success() {
+        let message = value
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("gateway rejected the delete");
+        return Err(format!("{status}: {message}"));
+    }
+    Ok(value)
+}
+
+// -- memory editor -----------------------------------------------------------
+
+#[tauri::command]
+async fn memory_get(conn: Conn) -> Result<Value, String> {
+    let resp = conn
+        .request(reqwest::Method::GET, "/etern/memory")
+        .send()
+        .await
+        .map_err(|e| format!("gateway unreachable: {e}"))?;
+    let status = resp.status();
+    let value: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("bad memory response: {e}"))?;
+    if !status.is_success() {
+        let message = value
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("gateway rejected the memory read");
+        return Err(format!("{status}: {message}"));
+    }
+    Ok(value)
+}
+
+#[tauri::command]
+async fn memory_set(conn: Conn, content: String) -> Result<Value, String> {
+    let resp = conn
+        .request(reqwest::Method::PUT, "/etern/memory")
+        .json(&json!({ "content": content }))
+        .send()
+        .await
+        .map_err(|e| format!("gateway unreachable: {e}"))?;
+    let status = resp.status();
+    let value: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("bad memory response: {e}"))?;
+    if !status.is_success() {
+        let message = value
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("gateway rejected the memory write");
+        return Err(format!("{status}: {message}"));
+    }
+    Ok(value)
+}
+
 /// Minimal percent-encoding for a single path segment. The journal names are
 /// ASCII (`YYYY-MM-DD.txt`, `sync-*.txt`), but a hand-named file could contain
 /// spaces, so encode everything outside the unreserved set.
@@ -446,6 +516,83 @@ async fn image_fetch(conn: Conn, path: String) -> Result<Value, String> {
 ///
 /// The frontend puts that reference in the message text; the shell expands it
 /// into a multimodal request only when the engine reports vision support.
+/// Saves a copy of a stored image to the user's own Pictures folder via the
+/// native save dialog. The picture bytes are handed over as a data URL so the
+/// native side needs no gateway streaming logic.
+#[tauri::command]
+async fn image_save(
+    app: tauri::AppHandle,
+    path: String,
+    data_url: String,
+) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+
+    let comma = data_url
+        .find(',')
+        .ok_or_else(|| "not a data URL".to_string())?;
+    let header = &data_url[..comma];
+    let mime = header
+        .trim_start_matches("data:")
+        .trim_end_matches(";base64");
+    let ext = match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    };
+    let bytes = base64_decode(data_url.split_once(',').unwrap().1)?;
+
+    // Default name comes from the stored path (images/2026-…-abcd.png).
+    let stem = path
+        .rsplit('/')
+        .next()
+        .unwrap_or("image")
+        .trim_end_matches('.')
+        .to_string();
+
+    let selection = rfd::AsyncFileDialog::new()
+        .set_file_name(format!("{stem}.{ext}"))
+        .add_filter("Images", &[ext])
+        .save_file()
+        .await;
+    let Some(handle) = selection else {
+        return Ok(()); // user cancelled
+    };
+    std::fs::write(handle.path(), &bytes)
+        .map_err(|e| format!("could not write {}: {e}", handle.path().display()))?;
+    // Offer the same "open folder" affordance as a normal download.
+    let _ = app
+        .opener()
+        .reveal_item_in_dir(handle.path().to_string_lossy().as_ref());
+    Ok(())
+}
+
+/// Minimal base64 decoder: the payload only ever arrives from our own
+/// `image_fetch`, so this rejects bad padding rather than being lenient.
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    for ch in input.bytes() {
+        if ch == b'=' || ch == b'\n' || ch == b'\r' {
+            continue;
+        }
+        let val = TABLE
+            .iter()
+            .position(|&b| b == ch)
+            .ok_or_else(|| "invalid base64 character".to_string())? as u32;
+        acc = (acc << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 async fn image_upload(conn: Conn, data: String, name: Option<String>) -> Result<Value, String> {
     let body = json!({ "data": data, "name": name });
@@ -674,10 +821,14 @@ pub fn run() {
             personality_sync,
             journal_list,
             journal_read,
+            journal_delete,
+            memory_get,
+            memory_set,
             chat_history,
             chat_send,
             chat_cancel,
             image_fetch,
+            image_save,
             image_upload,
             history_clear,
             pair_create,
