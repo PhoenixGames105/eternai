@@ -1713,9 +1713,12 @@ internal const val TABLE_WRAP = 24
 
 /**
  * The padded ASCII-art layout: one list of screen rows, each row a list of
- * monospace cells already padded to its column width.
+ * monospace cells already padded to its column width, plus the logical data
+ * row each screen row belongs to (0 = header). Wrapped cells contribute
+ * several screen rows that share one data row, so zebra striping can follow
+ * the data row instead of flickering per screen line.
  */
-internal data class PaddedTable(val rows: List<List<String>>)
+internal data class PaddedTable(val rows: List<List<String>>, val rowIndexes: List<Int>)
 
 /**
  * Builds the padded monospace table.
@@ -1753,21 +1756,26 @@ internal fun paddedTable(header: List<String>, rows: List<List<String>>): Padded
     }
 
     val out = mutableListOf<List<String>>()
+    val owners = mutableListOf<Int>()
     // Header row: headers stay on one line (they are short by nature); a
     // longer one is truncated rather than wrapping into phantom rows.
     out += header.mapIndexed { col, cell ->
         cell.take(widths[col]).padEnd(widths[col])
     }
-    rows.forEach { row ->
+    owners += 0
+    rows.forEachIndexed { dataIndex, row ->
         val cells = header.indices.map { col ->
             cellLines(row.getOrNull(col).orEmpty(), widths[col])
         }
         val height = cells.maxOf { it.size }
         for (line in 0 until height) {
             out += header.indices.map { col -> cells[col].getOrNull(line) ?: " ".repeat(widths[col]) }
+            // Every screen line of a wrapped cell keeps the data-row id, so
+            // striping follows the row, not the line.
+            owners += dataIndex + 1
         }
     }
-    return PaddedTable(out)
+    return PaddedTable(out, owners)
 }
 
 /**
@@ -1790,14 +1798,16 @@ private fun MessageTable(header: List<String>, rows: List<List<String>>) {
             .horizontalScroll(rememberScrollState()),
     ) {
         grid.rows.forEachIndexed { lineIndex, cells ->
-            val isHeader = lineIndex == 0
-            val bodyLine = lineIndex - 1
+            // The data-row id decides the stripe, so a wrapped cell's extra
+            // lines stay the same colour as the row they belong to.
+            val dataRow = grid.rowIndexes.getOrElse(lineIndex) { lineIndex }
+            val isHeader = dataRow == 0
             Row {
                 cells.forEach { cell ->
                     val background = when {
                         isHeader -> headBg
-                        bodyLine % 2 == 1 -> zebra
-                        else -> surface
+                        dataRow % 2 == 0 -> surface
+                        else -> zebra
                     }
                     Box(Modifier.background(background)) {
                         Text(

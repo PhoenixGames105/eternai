@@ -92,6 +92,22 @@ class MarkdownTest {
     }
 
     @Test
+    fun wrappedCellLinesShareOneRowStripe() {
+        val table = paddedTable(
+            listOf("Col"),
+            listOf(
+                listOf("short"),
+                listOf("a".repeat(60)),
+                listOf("another short one"),
+            ),
+        )
+        // Header, 1 line, 3 wrapped lines, 1 line.
+        assertEquals(6, table.rows.size)
+        // Every screen line of the wrapped cell owns data row 2.
+        assertEquals(listOf(0, 1, 2, 2, 2, 3), table.rowIndexes)
+    }
+
+    @Test
     fun escapedPipeStaysInsideCell() {
         // Built char by char: the escape is a literal backslash + pipe.
         // A backslash-quoted string keeps this exact even on odd editors.
