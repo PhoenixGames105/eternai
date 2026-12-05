@@ -6,6 +6,9 @@ import dev.eternai.core.DeviceIdentity
 const val MIN_EDGE_MAX_TOKENS = 128
 const val MAX_EDGE_MAX_TOKENS = 20_000
 
+/** Upper bound of the high-power prompt cap, mirroring the desktop slider. */
+const val MAX_HIGH_POWER_CTX = 262_144
+
 /**
  * Compute backend for the embedded edge server.
  *
@@ -210,6 +213,18 @@ class Prefs(context: Context) {
         get() = sp.getBoolean(KEY_EDGE_SERVER, DEFAULT_EDGE_SERVER)
         set(value) = sp.edit().putBoolean(KEY_EDGE_SERVER, value).apply()
 
+    /**
+     * Cap on the high-power prompt window (tokens). 0 means "no cap beyond
+     * what the engine advertises"; otherwise the window never exceeds this,
+     * mirroring the desktop app's context-size setting.
+     */
+    var highPowerContextCap: Int
+        get() = sp.getInt(KEY_HIGH_POWER_CTX, 0)
+            .coerceIn(0, MAX_HIGH_POWER_CTX)
+        set(value) = sp.edit()
+            .putInt(KEY_HIGH_POWER_CTX, value.coerceIn(0, MAX_HIGH_POWER_CTX))
+            .apply()
+
     /** Loopback port the embedded server listens on. Fixed so the client URL is stable. */
     val edgeServerPort: Int
         get() = DEFAULT_EDGE_SERVER_PORT
@@ -313,6 +328,7 @@ class Prefs(context: Context) {
         const val KEY_REMOTE_THINKING = "remote_thinking"
         const val KEY_REMOTE_EFFORT = "remote_reasoning_effort"
         const val KEY_EDGE_SERVER = "edge_use_server"
+        const val KEY_HIGH_POWER_CTX = "high_power_ctx"
         const val KEY_EDGE_SERVER_MIGRATED = "edge_server_migrated"
         const val KEY_EDGE_BACKEND_MIGRATED = "edge_backend_migrated"
         const val KEY_EDGE_BACKEND = "edge_backend"

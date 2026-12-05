@@ -120,6 +120,7 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.eternai.app.data.MAX_EDGE_MAX_TOKENS
+import dev.eternai.app.data.MAX_HIGH_POWER_CTX
 import dev.eternai.app.data.MIN_EDGE_MAX_TOKENS
 import dev.eternai.app.viewmodel.ChatViewModel
 
@@ -1039,8 +1040,37 @@ private fun DesktopModelSection(vm: ChatViewModel, ui: ChatViewModel.UiState) {
                 )
             }
         }
+        Spacer(Modifier.height(16.dp))
+
+        var ctxCap by remember(ui.highPowerCtxCap) {
+            mutableStateOf(if (ui.highPowerCtxCap > 0) ui.highPowerCtxCap.toFloat() else 0f)
+        }
+        Text(
+            if (ctxCap <= 0f) "Context size: engine default"
+            else "Context size: " + kfmt(ctxCap),
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        Slider(
+            value = ctxCap,
+            onValueChange = { ctxCap = it },
+            onValueChangeFinished = { vm.setHighPowerCtxCap(ctxCap.toInt()) },
+            valueRange = 0f..MAX_HIGH_POWER_CTX.toFloat(),
+            // A wide range needs visible steps: the far left is "no cap".
+            steps = 31,
+        )
+        Text(
+            "Caps how much conversation is sent with each prompt to the high-power " +
+                "model, mirroring the desktop app's setting. The far left follows " +
+                "the engine's own window; the engine's -c limit still applies.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
+
+/** Formats a token count the way the slider does: 8192 → 8k, 262144 → 256k. */
+private fun kfmt(tokens: Float): String =
+    if (tokens >= 1024f) "${(tokens / 1024f).toInt()}k tokens" else "${tokens.toInt()} tokens"
 
 @Composable
 private fun ImageGeneratorSection(vm: ChatViewModel, ui: ChatViewModel.UiState) {

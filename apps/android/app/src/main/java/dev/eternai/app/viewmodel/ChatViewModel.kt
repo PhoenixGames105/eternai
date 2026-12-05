@@ -110,6 +110,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             edgeThinking = prefs.edgeThinking,
             remoteThinking = prefs.remoteThinking,
             remoteReasoningEffort = prefs.remoteReasoningEffort,
+            highPowerCtxCap = prefs.highPowerContextCap,
             engineIsServer = prefs.edgeUseServer,
             edgeBackend = prefs.edgeBackend,
             voiceAvailable = voiceInput.available,
@@ -229,6 +230,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val remoteThinking: String = "",
         /** Desktop-model `reasoning_effort` label; "" uses the template default. */
         val remoteReasoningEffort: String = "",
+        /**
+         * Cap on the high-power prompt window, mirroring the desktop app's
+         * context-size setting; 0 follows the engine's advertised `n_ctx`.
+         */
+        val highPowerCtxCap: Int = 0,
         val imageSettings: ImageGenerationSettings = ImageGenerationSettings(),
         val imageSettingsStatus: String? = null,
         /** True when edge prompts go to the embedded llama.cpp server. */
@@ -756,7 +762,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     // still has to land on a budget the phone can actually serve.
                     disposeWindow(
                         localContext.turnsForEdgeWindow(),
-                        highPowerContext(probe.health?.nCtx ?: 0),
+                        cappedHighPowerContext(probe.health?.nCtx ?: 0, prefs.highPowerContextCap),
                         HIGH_POWER_RESPONSE_RESERVE,
                         OutboxSync.DEFAULT_EDGE_OVERHEAD + personalityOverhead,
                         null,
@@ -994,6 +1000,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val v = if (effort in RemoteThinking.EFFORTS) effort else RemoteThinking.DEFAULT_EFFORT
         prefs.remoteReasoningEffort = v
         _ui.update { it.copy(remoteReasoningEffort = v) }
+    }
+
+    /** Caps the high-power prompt window; 0 follows the engine's `n_ctx`. */
+    fun setHighPowerCtxCap(tokens: Int) {
+        prefs.highPowerContextCap = tokens
+        _ui.update { it.copy(highPowerCtxCap = prefs.highPowerContextCap) }
     }
 
     /**
@@ -1511,6 +1523,17 @@ private const val DEFAULT_HIGH_POWER_CTX = 8192L
  */
 internal fun highPowerContext(nCtx: Long): Long =
     maxOf(if (nCtx > 0) nCtx else DEFAULT_HIGH_POWER_CTX, OutboxSync.DEFAULT_EDGE_CTX)
+
+/**
+ * Mirrors the desktop app's Desktop context size setting: a stored cap (0 =
+ * unset) narrows the window the engine's `n_ctx` would otherwise allow, so a
+ * user who runs a smaller `-c` or wants shorter prompts does not have to
+ * guess at the edge.
+ */
+internal fun cappedHighPowerContext(nCtx: Long, capTokens: Int): Long {
+    val ctx = highPowerContext(nCtx)
+    return if (capTokens > 0) minOf(ctx, capTokens.toLong()) else ctx
+}
 
 /**
  * Largest power of two that keeps the longest edge at or above [maxEdge].

@@ -25,4 +25,14 @@ class HighPowerContextTest {
         // below what the edge path already assumes, or disposeWindow rejects it.
         assertEquals(OutboxSync.DEFAULT_EDGE_CTX, highPowerContext(1_024))
     }
+
+    @Test
+    fun aStoredCapNarrowsTheWindow() {
+        assertEquals(65_536L, cappedHighPowerContext(262_144, 65_536))
+    }
+
+    @Test
+    fun anUnsetCapFollowsTheEngineWindow() {
+        assertEquals(262_144L, cappedHighPowerContext(262_144, 0))
+    }
 }
