@@ -1,6 +1,6 @@
 [package]
 name = "etern-desktop"
-version = "0.1.3"
+version = "0.1.4"
 description = "eternAI desktop companion"
 edition = "2021"
 license = "MIT"
