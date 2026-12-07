@@ -99,6 +99,11 @@ on another machine.
 The desktop app shows a pairing QR code (choose Local Wi-Fi or Tailscale);
 scan it once with the Android app to pair.
 
+Closing the window hides it to the system tray — the companion and its
+embedded gateway keep running there. Left-click the tray icon (or use
+*Show window*) to bring it back; *Exit* from the tray menu stops the
+gateway and quits. `ETERN_CLOSE_TO_TRAY=0` restores close-means-quit.
+
 ## Tests
 
 ```bat
