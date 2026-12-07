@@ -65,6 +65,10 @@ pub struct Status {
 pub struct Gateway(Arc<etern_gateway::Running>);
 
 impl Gateway {
+    /// Stops the gateway's listeners gracefully. Idempotent.
+    pub fn shutdown(&self) {
+        self.0.shutdown();
+    }
     pub fn status(&self) -> Status {
         Status {
             running: true,

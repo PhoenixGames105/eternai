@@ -109,8 +109,9 @@ pub struct Running {
 }
 
 impl Running {
-    /// Stops both listeners gracefully. Safe to call more than once.
-    pub fn shutdown(self) {
+    /// Stops both listeners gracefully. Safe to call twice: the second call
+    /// finds the TLS handle already taken and only re-signals the shutdown.
+    pub fn shutdown(&self) {
         if let Some(h) = self.tls_slot.lock().unwrap().take() {
             h.graceful_shutdown(None);
         }

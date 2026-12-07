@@ -869,8 +869,97 @@ pub fn run() {
             device_revoke,
             pair_qr
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running eternAI desktop");
+        .setup(|app| {
+            use tauri::menu::{Menu, MenuItem};
+            use tauri::tray::{TrayIconBuilder, TrayIconEvent};
+            use tauri::Manager;
+
+            let show = MenuItem::with_id(app, "show", "Show window", true, None::<&str>)?;
+            let exit = MenuItem::with_id(app, "exit", "Exit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &exit])?;
+
+            let _tray = TrayIconBuilder::new()
+                .icon(app.default_window_icon().expect("app icon").to_owned())
+                .menu(&menu)
+                .tooltip("eternAI")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => show_window(app),
+                    // Exit stops the gateway first so both listeners close
+                    // gracefully, then the process goes.
+                    "exit" => {
+                        shutdown_gateway(app);
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                // A left click restores the window; the right click (or the
+                // menu button) opens the context menu.
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: tauri::tray::MouseButton::Left,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        show_window(&app);
+                    }
+                })
+                .build(app)?;
+
+            // Closing the window hides it instead of quitting, so the
+            // companion — and the gateway it hosts — stays available from
+            // the tray. Exit from the tray menu is the only way out.
+            // `ETERN_CLOSE_TO_TRAY=0` restores close-means-quit.
+            let close_to_tray = std::env::var("ETERN_CLOSE_TO_TRAY")
+                .map(|v| v != "0")
+                .unwrap_or(true);
+            if let Some(window) = app.get_webview_window("main") {
+                let win = window.clone();
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        if close_to_tray {
+                            api.prevent_close();
+                            let _ = win.hide();
+                        }
+                    }
+                });
+            }
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while running eternAI desktop")
+        .run(|app, event| {
+            // Any other exit path (OS shutdown, window closed with the
+            // tray disabled) still stops the listeners gracefully.
+            if let tauri::RunEvent::Exit = event {
+                shutdown_gateway(app);
+            }
+        });
+}
+
+/// Shows and focuses the main window from the tray.
+fn show_window(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Stops the embedded gateway's listeners. Safe to call more than once and
+/// when nothing is embedded.
+fn shutdown_gateway(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Ok(guard) = app
+        .state::<std::sync::Mutex<Option<embedded_gateway::Gateway>>>()
+        .lock()
+    {
+        if let Some(gw) = guard.as_ref() {
+            gw.shutdown();
+        }
+    }
 }
 
 #[cfg(test)]

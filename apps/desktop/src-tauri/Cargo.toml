@@ -18,7 +18,7 @@ etern-core = { path = "../../../crates/etern-core" }
 # journal, images, and the UI. Same ports and protocol as before, so the
 # Android side is unchanged.
 etern-gateway = { path = "../../../crates/etern-gateway" }
-tauri = { version = "2.12", features = [] }
+tauri = { version = "2.12", features = ["tray-icon", "image-png"] }
 tauri-plugin-opener = "2.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
