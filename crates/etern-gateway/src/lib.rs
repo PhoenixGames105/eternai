@@ -34,7 +34,7 @@
 //! Everything except `/health` requires a bearer token when one is configured.
 
 mod auth;
-mod config;
+pub mod config;
 mod engine;
 mod fetch;
 mod health;
@@ -100,13 +100,37 @@ pub struct AppState {
     pub tailscale_ip: Option<String>,
 }
 
-#[tokio::main]
-async fn main() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "etern_gateway=info,tower_http=warn".into());
-    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
+/// A running gateway: the shared state plus the shutdown handles for both
+/// listeners, so an embedder (the desktop app) can stop it cleanly.
+pub struct Running {
+    pub state: Arc<AppState>,
+    tls_slot: Arc<std::sync::Mutex<Option<axum_server::Handle<std::net::SocketAddr>>>>,
+    shutdown_bus: tokio::sync::broadcast::Sender<()>,
+}
 
-    let cfg = GatewayConfig::build(std::env::args().skip(1), |k| std::env::var(k).ok());
+impl Running {
+    /// Stops both listeners gracefully. Safe to call more than once.
+    pub fn shutdown(self) {
+        if let Some(h) = self.tls_slot.lock().unwrap().take() {
+            h.graceful_shutdown(None);
+        }
+        let _ = self.shutdown_bus.send(());
+    }
+
+    /// The self-signed cert pin phones pair against, when TLS is enabled.
+    pub fn tls_pin(&self) -> Option<&str> {
+        self.state.tls_pin.as_deref()
+    }
+}
+
+/// Boots the gateway exactly as the standalone binary does — config, store,
+/// journal catch-up, engine probe, prober, plain and TLS listeners — and
+/// returns once both are bound. The caller owns the returned handle and the
+/// process stays alive for the gateway's lifetime through it.
+pub async fn run(
+    cfg: GatewayConfig,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<Running, String> {
     if cfg.token.is_none() && cfg.listen.ip().is_unspecified() {
         tracing::warn!(
             "no token configured on a LAN-reachable listener; \
@@ -114,19 +138,17 @@ async fn main() {
         );
     }
 
-    let store = Store::open(&cfg.store_path).unwrap_or_else(|e| {
-        panic!("cannot open store {}: {e}", cfg.store_path.display())
-    });
-    let journal_instance = Journal::new(cfg.journal_dir.clone(), store.clone()).unwrap_or_else(|e| {
-        panic!("cannot open journal {}: {e}", cfg.journal_dir.display())
-    });
+    let store = Store::open(&cfg.store_path)
+        .map_err(|e| format!("cannot open store {}: {e}", cfg.store_path.display()))?;
+    let journal_instance = Journal::new(cfg.journal_dir.clone(), store.clone())
+        .map_err(|e| format!("cannot open journal {}: {e}", cfg.journal_dir.display()))?;
 
     // Build the desktop tool runtime. `web_search` reaches SearXNG only when a
     // base URL is configured; otherwise it degrades to an explicit `no_network`
     // result (PLAN §6), which is the correct behaviour before Docker is set up.
-    let tools = build_tool_runtime(&cfg);
+    let tools = build_tool_runtime(&cfg)?;
     let image_settings = ImageSettingsStore::open(&cfg.tool_root)
-        .unwrap_or_else(|e| panic!("cannot open image generation settings: {e}"));
+        .map_err(|e| format!("cannot open image generation settings: {e}"))?;
 
     // TLS material for the LAN listener, when enabled. A failure here is
     // logged but not fatal: the plain listener still serves loopback, and the
@@ -150,7 +172,11 @@ async fn main() {
     });
     let lan_ip = lan_address.map(|ip| ip.to_string());
     let tailscale_ip = tailscale_address.map(|ip| ip.to_string());
-    let mut tls_shutdown: Option<axum_server::Handle<std::net::SocketAddr>> = None;
+
+    // The TLS handle lives in a shared cell: the shutdown watcher takes it
+    // out to stop the listener; `Running` keeps the cell for `shutdown()`.
+    let tls_slot: Arc<std::sync::Mutex<Option<axum_server::Handle<std::net::SocketAddr>>>> =
+        Arc::new(std::sync::Mutex::new(None));
 
     let state = Arc::new(AppState {
         engine: Engine::new(&cfg),
@@ -185,10 +211,12 @@ async fn main() {
     journal::spawn_daily_scheduler(state.journal.clone(), summarizer);
 
     let app = build_router(state.clone());
+    // The TLS serve task below also moves `state`; keep a clone for the handle.
+    let running_state = state.clone();
 
     let listener = tokio::net::TcpListener::bind(state.cfg.listen)
         .await
-        .unwrap_or_else(|e| panic!("cannot bind {}: {e}", state.cfg.listen));
+        .map_err(|e| format!("cannot bind {}: {e}", state.cfg.listen))?;
     tracing::info!(
         listen = %state.cfg.listen,
         engine = %state.cfg.engine_base,
@@ -226,27 +254,50 @@ async fn main() {
                 tracing::error!(error = %e, "TLS listener stopped");
             }
         });
-        tls_shutdown = Some(tls_handle);
+        // The watcher below takes the handle out of the cell to stop the TLS
+        // listener; `Running` keeps the cell so `shutdown()` can do the same.
+        *tls_slot.lock().unwrap() = Some(tls_handle);
     }
 
-    let (handle, shutdown) = tokio::sync::oneshot::channel::<()>();
+    // Shutdown has two triggers: the host dropping its watch sender (the
+    // desktop app exiting) or, in the standalone binary, Ctrl+C. Both funnel
+    // into the same oneshot the server watches.
+    // One broadcast feeds the server's graceful shutdown; the watcher and
+    // `Running::shutdown` both send on it, and the server stops on the first.
+    let (shutdown_bus, mut shutdown_sub) = tokio::sync::broadcast::channel::<()>(2);
+    let watcher_bus = shutdown_bus.clone();
+    let watcher_slot = tls_slot.clone();
+    let mut watch = shutdown;
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = handle.send(());
-            if let Some(h) = tls_shutdown {
-                h.graceful_shutdown(None);
-            }
+        tokio::select! {
+            _ = watch.changed() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        let _ = watcher_bus.send(());
+        if let Some(h) = watcher_slot.lock().unwrap().take() {
+            h.graceful_shutdown(None);
         }
     });
 
-    if let Err(e) = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = shutdown.await;
-        })
-        .await
-    {
-        tracing::error!(error = %e, "server stopped");
-    }
+    let server_shutdown = async move {
+        // A closed channel (all senders dropped) also means shutdown.
+        let _ = shutdown_sub.recv().await;
+    };
+
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app)
+            .with_graceful_shutdown(server_shutdown)
+            .await
+        {
+            tracing::error!(error = %e, "server stopped");
+        }
+    });
+
+    Ok(Running {
+        state: running_state,
+        tls_slot,
+        shutdown_bus,
+    })
 }
 
 /// The full route table, shared by the plain and TLS listeners.
@@ -576,10 +627,9 @@ async fn handle_search(
 /// `web_search` is backed by SearXNG when configured, else always reports
 /// `no_network`, and `generate_image` is backed by the Stable Diffusion web UI
 /// at `--sd` (defaulted), or removed from the tool set when disabled.
-fn build_tool_runtime(cfg: &GatewayConfig) -> Arc<ToolRuntime> {
-    let sandbox = etern_core::Sandbox::desktop(&cfg.tool_root).unwrap_or_else(|e| {
-        panic!("cannot open tool sandbox {}: {e}", cfg.tool_root.display())
-    });
+fn build_tool_runtime(cfg: &GatewayConfig) -> Result<Arc<ToolRuntime>, String> {
+    let sandbox = etern_core::Sandbox::desktop(&cfg.tool_root)
+        .map_err(|e| format!("cannot open tool sandbox {}: {e}", cfg.tool_root.display()))?;
     let searcher = match cfg.searxng_url.as_deref() {
         Some(base) => {
             tracing::info!(searxng = %base, "web_search enabled");
@@ -591,7 +641,7 @@ fn build_tool_runtime(cfg: &GatewayConfig) -> Arc<ToolRuntime> {
         }
     };
     let runtime = ToolRuntime::new(DeviceProfile::Desktop, sandbox, searcher)
-        .unwrap_or_else(|e| panic!("cannot init tool runtime: {e}"))
+        .map_err(|e| format!("cannot init tool runtime: {e}"))?
         .with_fetcher(Arc::new(fetch::HttpFetcher::new()));
     let runtime = match cfg.sd_url.as_deref() {
         Some(base) => {
@@ -603,7 +653,7 @@ fn build_tool_runtime(cfg: &GatewayConfig) -> Arc<ToolRuntime> {
             runtime.disable_tool(etern_core::tool::GENERATE_IMAGE)
         }
     };
-    Arc::new(runtime)
+    Ok(Arc::new(runtime))
 }
 
 /// Advertise tool definitions (the OpenAI `tools` array) so a client can pass

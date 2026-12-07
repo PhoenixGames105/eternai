@@ -67,10 +67,24 @@
 
         <!-- Settings -->
         <section id="view-settings" class="view">
-          <h2>Gateway connection</h2>
+          <h2>This computer (host)</h2>
           <p class="hint">
-            The desktop app is a thin shell over the eternAI gateway. Enter the gateway
-            base URL and bearer token, then save. These are stored locally on this machine.
+            The desktop app runs its own gateway in-process: the conversation
+            store, Journal, memory, tools, and the phone-facing TLS listener
+            all live here. Data is kept in the folder shown below. The
+            connection fields further down only matter when you want the app
+            to talk to a gateway on another machine.
+          </p>
+          <div id="host-status" class="status"></div>
+          <div class="row">
+            <button id="host-use-embedded">Use the embedded gateway</button>
+          </div>
+
+          <h2 class="mt">Gateway connection</h2>
+          <p class="hint">
+            Points the app at a gateway. Leave the base URL at
+            <code>http://127.0.0.1:8090</code> for the embedded one; enter
+            another machine's address to use a remote gateway instead.
           </p>
           <label class="field">
             <span>Base URL</span>

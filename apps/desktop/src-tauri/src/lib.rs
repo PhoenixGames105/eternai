@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::Emitter;
 
+pub mod embedded_gateway;
 pub mod tool_loop;
 
 /// Where the gateway lives and how to authenticate. The frontend owns these
@@ -134,6 +135,24 @@ fn thinking_kwargs(
 }
 
 // -- simple request/response commands --------------------------------------
+
+/// Describes the embedded gateway: whether it started, where it listens,
+/// and where its data lives. The frontend falls back to an external gateway
+/// when this reports a failure.
+#[tauri::command]
+fn gateway_status(
+    gateway: tauri::State<'_, std::sync::Mutex<Option<embedded_gateway::Gateway>>>,
+) -> embedded_gateway::Status {
+    match gateway.lock() {
+        Ok(guard) => match guard.as_ref() {
+            Some(g) => g.status(),
+            None => embedded_gateway::stopped_status(
+                "the embedded gateway did not start (is its port already in use?)".into(),
+            ),
+        },
+        Err(_) => embedded_gateway::stopped_status("gateway state unavailable".into()),
+    }
+}
 
 /// Unauthenticated reachability + engine state. The frontend polls this for the
 /// model chip and the "am I at home" indicator.
@@ -810,10 +829,24 @@ pub fn recordable_turn(turn_id: &str, exchange: &[ChatMessage]) -> Option<Value>
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Boot the gateway in-process before the window opens: the UI polls
+    // `/health` on loopback, so the listeners must already be up. A boot
+    // failure is surfaced through `gateway_status`, not a crash — with an
+    // external gateway configured the app still works.
+    let gateway = std::sync::Mutex::new(match embedded_gateway::boot_once() {
+        embedded_gateway::Boot::Running(g) => Some(g),
+        embedded_gateway::Boot::Failed(e) => {
+            eprintln!("embedded gateway did not start: {e}");
+            None
+        }
+    });
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(Turns::default())
+        .manage(gateway)
         .invoke_handler(tauri::generate_handler![
+            gateway_status,
             gateway_health,
             gateway_props,
             image_settings_get,

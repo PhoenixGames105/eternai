@@ -27,7 +27,8 @@ crates/
                  fetch, image upload/store, Stable Diffusion image generation
   etern-ffi      UniFFI bindings that run the harness + edge tools on Android
 apps/
-  desktop        Tauri (React/TS) desktop app: chat UI, tool loop, pairing QR
+  desktop        Tauri (React/TS) desktop app: chat UI, tool loop, pairing QR,
+                 and the embedded gateway (one process is the whole host)
   android        Android app (Kotlin + native llama.cpp): edge model + harness
 PLAN.md          The full design document (architecture, budgets, decisions)
 ```
@@ -67,24 +68,33 @@ PLAN.md          The full design document (architecture, budgets, decisions)
 
 ## Build & run (desktop)
 
-```bat
-:: Gateway (from the directory where your Journal/memory/inbox live)
-start-gateway.bat
+The desktop app is the whole host: it embeds the gateway in-process
+(same ports, same data files, same protocol), so there is no separate
+gateway step.
 
-:: Desktop app (dev mode)
+```bat
+:: Windows desktop app (dev mode) — runs the gateway itself
 run-desktop.bat
 ```
 
-Or manually:
+Manually:
 
 ```bat
-cargo build -p etern-gateway
-etern-gateway.exe --tls-listen=8443 --searxng=http://127.0.0.1:5678
-
 cd apps\desktop
 npm install
 npm run tauri dev
 ```
+
+The app boots its gateway against `C:\Users\phoenix` by default
+(`etern.db`, `Journal/`, `memory/`, `images/`, `tls/`); set
+`ETERN_DATA_DIR` to move it. Optional endpoints come from the
+environment: `ETERN_SEARXNG` (defaults to `http://127.0.0.1:5678`),
+`ETERN_ENGINE`, `ETERN_SD`.
+
+The standalone gateway (`start-gateway.bat`) still exists and behaves
+identically — run at most one of the two, since they share the port —
+and the app's connection settings still let you point it at a gateway
+on another machine.
 
 The desktop app shows a pairing QR code (choose Local Wi-Fi or Tailscale);
 scan it once with the Android app to pair.

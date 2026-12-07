@@ -229,6 +229,7 @@ tabs.forEach((tab) =>
       void refreshPersonalityFromGateway();
       void refreshImageSettings();
       void refreshMemory();
+      void refreshHostStatus();
     }
   }),
 );
@@ -1083,6 +1084,47 @@ if (setThinking && setThinkingEffort) {
     saveThinking();
   });
 }
+
+// -- embedded host status ----------------------------------------------------
+
+interface HostStatus {
+  running: boolean;
+  error?: string | null;
+  base: string;
+  tls_port?: number | null;
+  cert_pin?: string | null;
+  data_dir: string;
+}
+
+const hostStatusEl = document.getElementById("host-status")!;
+
+async function refreshHostStatus() {
+  try {
+    const s = (await invoke("gateway_status")) as HostStatus;
+    if (s.running) {
+      hostStatusEl.className = "status ok";
+      const tls = s.tls_port ? ` · TLS :${s.tls_port} (phones pair here)` : "";
+      hostStatusEl.textContent = `Embedded gateway running at ${s.base}${tls} · data in ${s.data_dir}`;
+    } else {
+      hostStatusEl.className = "status err";
+      hostStatusEl.textContent = s.error ?? "The embedded gateway is not running.";
+    }
+  } catch (err) {
+    hostStatusEl.className = "status err";
+    hostStatusEl.textContent = String(err);
+  }
+}
+
+document.getElementById("host-use-embedded")!.addEventListener("click", async () => {
+  const s = (await invoke("gateway_status")) as HostStatus;
+  conn = { base: s.base, token: conn.token };
+  setBase.value = conn.base;
+  saveConn();
+  setStatus.className = "status ok";
+  setStatus.textContent = "Using the embedded gateway.";
+  pollStatus();
+  void refreshChatHistory();
+});
 
 document.getElementById("set-save")!.addEventListener("click", () => {
   conn = { base: setBase.value.trim().replace(/\/+$/, ""), token: setToken.value.trim() };

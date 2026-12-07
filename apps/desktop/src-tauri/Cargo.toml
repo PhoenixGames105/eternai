@@ -14,6 +14,10 @@ tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
 etern-core = { path = "../../../crates/etern-core" }
+# The gateway is embedded so one process runs the whole host: gateway, tools,
+# journal, images, and the UI. Same ports and protocol as before, so the
+# Android side is unchanged.
+etern-gateway = { path = "../../../crates/etern-gateway" }
 tauri = { version = "2.12", features = [] }
 tauri-plugin-opener = "2.7"
 serde = { version = "1", features = ["derive"] }
@@ -22,7 +26,8 @@ reqwest = { version = "0.12", features = ["json", "stream"] }
 futures-util = "0.3"
 # Only for `time::timeout`, which lets a stop be noticed while the engine is
 # still thinking and streaming nothing.
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # QR rendering only (no image crate); we emit SVG from the module grid.
 qrcode = { version = "0.14", default-features = false }
 rfd = "0.15"

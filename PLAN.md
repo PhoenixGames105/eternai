@@ -251,6 +251,8 @@ LAN-only, but your scripts already bind `0.0.0.0` with `api_key: false`, so "LAN
 
 **M6 is the risk.** Everything before it is well-trodden. Budget the chaos testing: kill the engine mid-stream, drop TLS mid-push, force a model swap mid-window, replay the outbox twice, corrupt a journal file and rebuild it.
 
+| **M10** ✅ | All-in-one Windows host: the gateway embedded in the desktop app | manual + on-device — **done:** `etern-gateway` became a library (`cargo run -p etern-gateway --bin gateway` still builds the identical standalone process); the Tauri shell boots it in-process on its own tokio runtime before the window opens (`embedded_gateway.rs`), on the same 8090/8443 ports rooted at `C:\Users\phoenix` (`ETERN_DATA_DIR` overrides), reusing the existing `tls/` cert so paired phones keep working without re-pairing. Graceful shutdown moved from a Ctrl+C-only path to a broadcast the host fires (plus Ctrl+C for the binary). Settings grew a "This computer" section (`gateway_status`) showing the embedded listener, TLS port and data dir, with a button to snap the connection back to it; a configured external base URL still wins, so a remote gateway remains a settings change. 177 gateway + 35 shell tests green; verified live: one process listening on 8090 + 8443, health reporting engine ready, cert pin unchanged. |
+
 ---
 
 ## 11. Standing constraints
