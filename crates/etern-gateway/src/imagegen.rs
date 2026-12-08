@@ -50,7 +50,7 @@ impl ImageGenerator for SdImageGenerator {
     fn generate(&self, req: &ImageRequest) -> ImageGenOutcome {
         let url = format!("{}/sdapi/v1/txt2img", self.base);
         let seed = if req.seed < 0 { -1 } else { req.seed };
-        let payload = json!({
+        let mut payload = json!({
             "prompt": req.prompt,
             "negative_prompt": req.negative_prompt,
             "width": req.width,
@@ -63,6 +63,14 @@ impl ImageGenerator for SdImageGenerator {
             "batch_size": 1,
             "n_iter": 1,
         });
+        // Sampler and scheduler decide most of the output's look; without
+        // them the server falls back to whatever its UI was last set to.
+        if !req.sampler.is_empty() {
+            payload["sampler_name"] = json!(req.sampler);
+        }
+        if !req.scheduler.is_empty() {
+            payload["scheduler"] = json!(req.scheduler);
+        }
 
         let resp = match self.client().post(&url).json(&payload).send() {
             Ok(r) => r,
@@ -231,6 +239,8 @@ mod tests {
             steps: 1,
             cfg_scale: 7.0,
             seed: -1,
+            sampler: String::new(),
+            scheduler: String::new(),
         };
         match gen.generate(&req) {
             ImageGenOutcome::Unavailable(reason) => assert!(reason.contains("not reachable")),

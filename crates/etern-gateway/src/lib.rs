@@ -1278,7 +1278,9 @@ mod tests {
             "model_decides": false,
             "steps": 36,
             "cfg_scale": 5.5,
-            "appended_text": "<lora:portrait:0.8>"
+            "appended_text": "<lora:portrait:0.8>",
+            "sampler": "DPM++ 2M",
+            "scheduler": "karras"
         });
         let response = app(state.clone())
             .oneshot(

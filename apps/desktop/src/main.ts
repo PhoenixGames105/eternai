@@ -20,6 +20,8 @@ interface ImageGenerationSettings {
   steps: number;
   cfg_scale: number;
   appended_text: string;
+  sampler: string;
+  scheduler: string;
 }
 
 const DEFAULT_IMAGE_SETTINGS: ImageGenerationSettings = {
@@ -27,6 +29,8 @@ const DEFAULT_IMAGE_SETTINGS: ImageGenerationSettings = {
   steps: 20,
   cfg_scale: 7,
   appended_text: "",
+  sampler: "",
+  scheduler: "",
 };
 
 interface PersonalitySetting {
@@ -129,6 +133,8 @@ const imageModelDecides = document.getElementById("set-image-model-decides") as 
 const imageSteps = document.getElementById("set-image-steps") as HTMLInputElement;
 const imageCfgScale = document.getElementById("set-image-cfg-scale") as HTMLInputElement;
 const imageAppendedText = document.getElementById("set-image-appended-text") as HTMLTextAreaElement;
+const imageSampler = document.getElementById("set-image-sampler") as HTMLInputElement;
+const imageScheduler = document.getElementById("set-image-scheduler") as HTMLInputElement;
 const imageSettingsStatus = document.getElementById("set-image-status")!;
 
 function showImageSettings(settings: ImageGenerationSettings) {
@@ -136,6 +142,8 @@ function showImageSettings(settings: ImageGenerationSettings) {
   imageSteps.value = String(settings.steps);
   imageCfgScale.value = String(settings.cfg_scale);
   imageAppendedText.value = settings.appended_text;
+  imageSampler.value = settings.sampler ?? "";
+  imageScheduler.value = settings.scheduler ?? "";
   imageSteps.disabled = settings.model_decides;
   imageCfgScale.disabled = settings.model_decides;
 }
@@ -166,6 +174,8 @@ document.getElementById("set-image-save")!.addEventListener("click", async () =>
     steps: Number(imageSteps.value),
     cfg_scale: Number(imageCfgScale.value),
     appended_text: imageAppendedText.value,
+    sampler: imageSampler.value.trim(),
+    scheduler: imageScheduler.value.trim(),
   };
   imageSettingsStatus.className = "status";
   imageSettingsStatus.textContent = "Saving…";

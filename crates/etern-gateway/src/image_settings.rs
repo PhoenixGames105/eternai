@@ -12,6 +12,11 @@ pub struct ImageGenerationSettings {
     pub cfg_scale: f32,
     /// Text always appended to the positive prompt, e.g. a LoRA activation tag.
     pub appended_text: String,
+    /// SD sampler name ("Euler a", "DPM++ 2M", …); empty means the server's
+    /// own last-used sampler wins.
+    pub sampler: String,
+    /// SD scheduler id ("karras", "exponential", …); empty means automatic.
+    pub scheduler: String,
 }
 
 impl Default for ImageGenerationSettings {
@@ -21,6 +26,8 @@ impl Default for ImageGenerationSettings {
             steps: 20,
             cfg_scale: 7.0,
             appended_text: String::new(),
+            sampler: String::new(),
+            scheduler: String::new(),
         }
     }
 }
@@ -32,6 +39,12 @@ impl ImageGenerationSettings {
         }
         if !self.cfg_scale.is_finite() || !(0.0..=30.0).contains(&self.cfg_scale) {
             return Err("cfg_scale must be between 0 and 30".into());
+        }
+        if !self.sampler.is_empty() && self.sampler.chars().count() > 64 {
+            return Err("sampler must be 64 characters or fewer".into());
+        }
+        if !self.scheduler.is_empty() && self.scheduler.chars().count() > 64 {
+            return Err("scheduler must be 64 characters or fewer".into());
         }
         if self.appended_text.chars().count() > 2000 {
             return Err("appended_text must be 2000 characters or fewer".into());
@@ -49,6 +62,16 @@ impl ImageGenerationSettings {
         if !self.model_decides {
             result.insert("steps".into(), json!(self.steps));
             result.insert("cfg_scale".into(), json!(self.cfg_scale));
+        }
+
+        // A fixed sampler/scheduler always wins over the model's guess; the
+        // gateway's choice exists to keep output consistent, and an empty
+        // string means "leave the server default alone".
+        if !self.sampler.trim().is_empty() {
+            result.insert("sampler".into(), json!(self.sampler.trim()));
+        }
+        if !self.scheduler.trim().is_empty() {
+            result.insert("scheduler".into(), json!(self.scheduler.trim()));
         }
 
         let suffix = self.appended_text.trim();
@@ -133,6 +156,7 @@ mod tests {
             steps: 32,
             cfg_scale: 5.5,
             appended_text: " <lora:portrait:0.8> ".into(),
+            ..ImageGenerationSettings::default()
         };
         let args = settings.apply(&json!({
             "prompt": "oil painting",
@@ -161,6 +185,30 @@ mod tests {
         assert_eq!(args["prompt"], "portrait <lora:style:1>");
         assert_eq!(args["steps"], 40);
         assert_eq!(args["cfg_scale"], 8.0);
+    }
+
+    #[test]
+    fn fixed_sampler_and_scheduler_override_the_tools_guess() {
+        let settings = ImageGenerationSettings {
+            sampler: " DPM++ 2M ".into(),
+            scheduler: "karras".into(),
+            ..ImageGenerationSettings::default()
+        };
+        let args = settings.apply(&json!({
+            "prompt": "portrait",
+            "sampler": "Euler a",
+            "scheduler": "normal"
+        }));
+        assert_eq!(args["sampler"], "DPM++ 2M");
+        assert_eq!(args["scheduler"], "karras");
+    }
+
+    #[test]
+    fn empty_sampler_and_scheduler_leave_the_server_default() {
+        let settings = ImageGenerationSettings::default();
+        let args = settings.apply(&json!({"prompt": "x"}));
+        assert!(args.get("sampler").is_none());
+        assert!(args.get("scheduler").is_none());
     }
 
     #[test]

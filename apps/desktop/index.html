@@ -146,7 +146,9 @@
           <p class="hint">
             These settings are shared by the desktop and paired phone through the gateway.
             The model can choose steps and CFG scale by default; disable that to use the
-            fixed values below. Appended text is always added to the positive prompt last.
+            fixed values below. Sampler and scheduler, when filled in, are always
+            sent to the image server and override whatever it used last. Appended
+            text is always added to the positive prompt last.
           </p>
           <label class="field">
             <span>Sampling steps (1–150)</span>
@@ -155,6 +157,51 @@
           <label class="field">
             <span>CFG scale (0–30)</span>
             <input id="set-image-cfg-scale" type="number" min="0" max="30" step="0.1" value="7" />
+          </label>
+          <label class="field">
+            <span>Sampler</span>
+            <input id="set-image-sampler" type="text" maxlength="64" list="set-image-sampler-list"
+              placeholder="Server default (e.g. Euler a)" spellcheck="false" />
+            <datalist id="set-image-sampler-list">
+              <option value="Euler a"></option>
+              <option value="Euler"></option>
+              <option value="DPM++ 2M"></option>
+              <option value="DPM++ SDE"></option>
+              <option value="DPM++ 2M SDE"></option>
+              <option value="DPM++ 3M SDE"></option>
+              <option value="DPM2"></option>
+              <option value="DPM2 a"></option>
+              <option value="LMS"></option>
+              <option value="Heun"></option>
+              <option value="DDIM"></option>
+              <option value="PLMS"></option>
+              <option value="UniPC"></option>
+              <option value="LCM"></option>
+              <option value="Restart"></option>
+              <option value="Res Multistep"></option>
+            </datalist>
+          </label>
+          <label class="field">
+            <span>Scheduler</span>
+            <input id="set-image-scheduler" type="text" maxlength="64" list="set-image-scheduler-list"
+              placeholder="Automatic (e.g. karras)" spellcheck="false" />
+            <datalist id="set-image-scheduler-list">
+              <option value="automatic"></option>
+              <option value="karras"></option>
+              <option value="exponential"></option>
+              <option value="polyexponential"></option>
+              <option value="normal"></option>
+              <option value="simple"></option>
+              <option value="uniform"></option>
+              <option value="sgm_uniform"></option>
+              <option value="linear_quadratic"></option>
+              <option value="kl_optimal"></option>
+              <option value="ddim"></option>
+              <option value="align_your_steps"></option>
+              <option value="beta"></option>
+              <option value="turbo"></option>
+              <option value="bong_tangent"></option>
+            </datalist>
           </label>
           <label class="field">
             <span>Appended positive-prompt text (for example, a LoRA activation tag)</span>

@@ -1132,6 +1132,26 @@ private fun ImageGeneratorSection(vm: ChatViewModel, ui: ChatViewModel.UiState) 
             enabled = !draft.modelDecides,
         )
         OutlinedTextField(
+            value = draft.sampler,
+            onValueChange = { draft = draft.copy(sampler = it.take(64)) },
+            label = { Text("Sampler") },
+            supportingText = {
+                Text("Leave empty to keep the image server's last-used sampler. For example, Euler a or DPM++ 2M.")
+            },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = draft.scheduler,
+            onValueChange = { draft = draft.copy(scheduler = it.take(64)) },
+            label = { Text("Scheduler") },
+            supportingText = {
+                Text("Leave empty for automatic. For example, karras or exponential.")
+            },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
             value = draft.appendedText,
             onValueChange = { draft = draft.copy(appendedText = it.take(2000)) },
             label = { Text("Appended positive-prompt text") },

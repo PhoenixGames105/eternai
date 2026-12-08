@@ -40,10 +40,11 @@ PLAN.md          The full design document (architecture, budgets, decisions)
 - (Optional) SearXNG for `web_search`, e.g. at `http://127.0.0.1:5678`
 - (Optional) A Stable Diffusion web UI (A1111-style `/sdapi/v1/txt2img`) for
   `generate_image`, assumed at `http://127.0.0.1:7860` unless `--sd=` says otherwise
-- The image generator's sampling steps, CFG scale, and appended prompt suffix are
-  configurable in **Settings → Image generator** on desktop or in the Android
-  app's **Settings → Image generator** page. These settings are shared through
-  the gateway.
+- The image generator's sampling steps, CFG scale, sampler, scheduler, and
+  appended prompt suffix are configurable in **Settings → Image generator** on
+  desktop or in the Android app's **Settings → Image generator** page. These
+  settings are shared through the gateway; a fixed sampler/scheduler overrides
+  the server's last-used values so output stays consistent.
 - (Optional) Vision: if your `llama-server` was started with a multimodal
   projector (`--mmproj`), attached images are sent to it as picture content
 - (Optional) Tailscale — the gateway auto-advertises its Tailscale IP so the

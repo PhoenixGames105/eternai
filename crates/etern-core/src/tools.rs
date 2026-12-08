@@ -324,7 +324,8 @@ pub fn desktop_tools() -> Vec<ToolSpec> {
                           server, and save it under images/ in the workspace. Only available while the \
                           desktop image server is reachable. Returns the saved path, which the user can \
                           open; describe what you made rather than claiming to see it. User gateway \
-                          settings may override steps and cfg_scale, and may append text to the prompt.",
+                          settings may override steps, cfg_scale, sampler, and scheduler, and may \
+                          append text to the prompt.",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -661,6 +662,11 @@ pub struct ImageRequest {
     /// `-1` means "pick one", which the backend resolves so the result can
     /// report what actually produced the picture.
     pub seed: i64,
+    /// SD sampler name ("Euler a", "DPM++ 2M", …); empty means leave the
+    /// server's own setting alone.
+    pub sampler: String,
+    /// SD scheduler id ("karras", "exponential", …); empty means automatic.
+    pub scheduler: String,
 }
 
 /// The outcome of an image generation. `Unavailable` is a *successful* tool
@@ -1235,6 +1241,8 @@ impl ToolRuntime {
            steps: args.get("steps").and_then(Value::as_u64).unwrap_or(20) as u32,
            cfg_scale: args.get("cfg_scale").and_then(Value::as_f64).unwrap_or(7.0) as f32,
            seed: args.get("seed").and_then(Value::as_i64).unwrap_or(-1),
+           sampler: arg_str(args, "sampler").trim().to_string(),
+           scheduler: arg_str(args, "scheduler").trim().to_string(),
        };
 
        match self.generator.generate(&req) {
@@ -2019,6 +2027,37 @@ mod tests {
         let request = generator.0.lock().unwrap().clone().unwrap();
         assert_eq!(request.steps, 34);
         assert_eq!(request.cfg_scale, 6.5);
+        // Absent sampler/scheduler stay empty so the server default wins.
+        assert_eq!(request.sampler, "");
+        assert_eq!(request.scheduler, "");
+    }
+
+    #[test]
+    fn generate_image_passes_sampler_and_scheduler_to_the_backend() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let generator = Arc::new(RecordingGenerator(std::sync::Mutex::new(None)));
+        let sandbox = Sandbox::desktop(tmp.path()).unwrap();
+        let runtime = ToolRuntime::new(
+            DeviceProfile::Desktop,
+            sandbox,
+            Arc::new(UnavailableSearcher),
+        )
+        .unwrap()
+        .with_generator(generator.clone());
+
+        runtime
+            .execute(
+                tool::GENERATE_IMAGE,
+                &json!({"prompt": "a fox", "sampler": "DPM++ 2M", "scheduler": "karras"}),
+                "m",
+                "t",
+                0,
+            )
+            .unwrap();
+
+        let request = generator.0.lock().unwrap().clone().unwrap();
+        assert_eq!(request.sampler, "DPM++ 2M");
+        assert_eq!(request.scheduler, "karras");
     }
 
     #[test]
