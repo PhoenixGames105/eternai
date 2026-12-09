@@ -1446,14 +1446,19 @@ mod tests {
     fn edge_tools_advertise_the_reduced_set() {
         let rt = edge_tools("defs");
         let defs: serde_json::Value = serde_json::from_str(&rt.definitions()).unwrap();
-        assert_eq!(defs.as_array().map(|a| a.len()), Some(3));
+        assert_eq!(defs.as_array().map(|a| a.len()), Some(5));
         assert_eq!(
             rt.names(),
-            vec!["read_file".to_string(), "write_file".to_string(), "remember".to_string()]
+            vec![
+                "read_file".to_string(),
+                "write_file".to_string(),
+                "list_dir".to_string(),
+                "remember".to_string(),
+                "grep".to_string()
+            ]
         );
         // The edge profile must not promise a search it cannot perform.
         assert!(!rt.definitions().contains("web_search"));
-        assert!(!rt.definitions().contains("list_dir"));
     }
 
     #[test]

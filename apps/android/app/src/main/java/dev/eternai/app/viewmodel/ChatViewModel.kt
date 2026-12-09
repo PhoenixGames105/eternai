@@ -1683,6 +1683,7 @@ internal fun toolLabel(name: String, ok: Boolean): String {
         "fetch_page" -> "fetched a page"
         "generate_image" -> "made an image"
         "web_search" -> "searched the web"
+        "grep" -> "searched the files"
         "remember" -> "saved a memory"
         "recall" -> "searched memories"
         "journal_read" -> "read the journal"

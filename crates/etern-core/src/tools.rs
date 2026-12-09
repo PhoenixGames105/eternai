@@ -346,8 +346,8 @@ pub fn desktop_tools() -> Vec<ToolSpec> {
 /// The reduced edge tool set (PLAN §6): fewer schemas, better compliance, and
 /// it saves the ~400 tokens of schema overhead. `web_search` is dropped because
 /// the SearXNG instance lives on the desktop — if it were reachable the phone
-/// would be using the high-power model anyway. `list_dir` is dropped as a
-/// convenience the small model rarely needs.
+/// would be using the high-power model anyway. The local read-only tools
+/// (`grep`, `list_dir`) stay: they work entirely inside the phone sandbox.
 pub fn edge_tools() -> Vec<ToolSpec> {
     desktop_tools()
         .into_iter()
@@ -356,11 +356,16 @@ pub fn edge_tools() -> Vec<ToolSpec> {
 }
 
 /// True for the tools a phone can honour itself. `web_search` is excluded
-/// because the SearXNG instance lives on the desktop, and `generate_image`
-/// because the image server does too — both are reachable exactly when the
-/// phone would be using the high-power model anyway.
+/// because the SearXNG instance lives on the desktop, `fetch_page` for the
+/// same reason, and `generate_image` because the image server does too — all
+/// three are reachable exactly when the phone would be using the high-power
+/// model anyway. The local tools (`grep`, `list_dir`, file IO, `remember`)
+/// all run inside the phone's own sandbox and stay available.
 pub fn is_edge_tool(name: &str) -> bool {
-    matches!(name, tool::READ_FILE | tool::WRITE_FILE | tool::REMEMBER)
+    matches!(
+        name,
+        tool::READ_FILE | tool::WRITE_FILE | tool::REMEMBER | tool::GREP | tool::LIST_DIR
+    )
 }
 
 /// The tool set for a device profile.
@@ -394,7 +399,7 @@ fn serialize_specs(specs: &[ToolSpec]) -> Value {
 ///
 /// Exists so the gateway can hand a phone the *reduced* edge set: the phone
 /// executes those tools itself, in its own sandbox, so it must never be told
-/// about `web_search` or `list_dir`, which it cannot honour.
+/// about `web_search` or `fetch_page`, which it cannot honour.
 pub fn definitions_for(profile: DeviceProfile) -> Value {
     serialize_specs(&tools_for(profile))
 }
@@ -1568,10 +1573,11 @@ mod tests {
         assert!(desktop.contains(&tool::GENERATE_IMAGE));
 
         let edge: Vec<_> = edge_tools().into_iter().map(|s| s.name).collect();
-        assert_eq!(edge, vec![tool::READ_FILE, tool::WRITE_FILE, tool::REMEMBER]);
+        assert_eq!(
+            edge,
+            vec![tool::READ_FILE, tool::WRITE_FILE, tool::LIST_DIR, tool::REMEMBER, tool::GREP]
+        );
         assert!(!edge.contains(&tool::WEB_SEARCH));
-        assert!(!edge.contains(&tool::LIST_DIR));
-        assert!(!edge.contains(&tool::GREP));
         assert!(!edge.contains(&tool::FETCH_PAGE));
         // The image server lives on the desktop, so the phone must not be told
         // about a tool it cannot honour offline.
@@ -1609,7 +1615,7 @@ mod tests {
         assert!(err.retryable, "the model should get its one automatic retry");
         // The edge projection follows the runtime, not the static list.
         let edge = rt.definitions_for_profile(DeviceProfile::Edge);
-        assert_eq!(edge.as_array().unwrap().len(), 3);
+        assert_eq!(edge.as_array().unwrap().len(), 5);
     }
 
     #[test]
@@ -1792,11 +1798,15 @@ mod tests {
     }
 
     #[test]
-    fn grep_unavailable_on_edge() {
+    fn grep_works_on_edge() {
         let tmp = tempfile::TempDir::new().unwrap();
         let rt = runtime(tmp.path(), DeviceProfile::Edge);
-        let err = rt.validate_call(tool::GREP, &json!({"pattern": "x"})).unwrap_err();
-        assert_eq!(err.kind, ToolErrorKind::UnknownTool);
+        std::fs::write(tmp.path().join("notes.txt"), "alpha\nbeta\n").unwrap();
+        let out = rt
+            .execute(tool::GREP, &json!({"pattern": "alpha"}), "m", "t", 0)
+            .unwrap();
+        let content = out.content.to_string();
+        assert!(content.contains("notes.txt"), "expected the match line: {content}");
     }
 
     // -- fetch_page ---------------------------------------------------------

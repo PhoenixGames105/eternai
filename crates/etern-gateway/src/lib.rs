@@ -1122,7 +1122,10 @@ mod tests {
             .collect();
         // A phone runs these itself in its own sandbox, so it must not be told
         // about tools it cannot honour.
-        assert_eq!(names, vec!["read_file", "write_file", "remember"]);
+        assert_eq!(
+            names,
+            vec!["read_file", "write_file", "list_dir", "remember", "grep"]
+        );
     }
 
     #[tokio::test]
