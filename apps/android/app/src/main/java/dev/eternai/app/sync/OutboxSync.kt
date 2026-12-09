@@ -30,6 +30,7 @@ class OutboxSync(private val app: EternApplication) {
     private val outbox = app.outbox
     private val pendingDeletes = app.pendingDeletes
     private val memory = LocalMemoryStore(File(app.filesDir, "memory/MEMORY.md"))
+    private val journal = LocalJournalStore(File(app.filesDir, "Journal"))
 
     /** Serialises flushes so two reconnects can't push the same batch twice. */
     private val mutex = Mutex()
@@ -133,7 +134,7 @@ class OutboxSync(private val app: EternApplication) {
     /** Flush then pull: the whole reconnect handshake in one call. */
     suspend fun syncNow(): SyncOutcome {
         val report = flush()
-        if (!report.ok) return SyncOutcome(report, null, null, null, null, null)
+        if (!report.ok) return SyncOutcome(report, null, null, null, null, null, null)
         // Replayed before the pulls below, so a turn deleted offline is already gone
         // from the desktop store by the time we ask it for a transcript and a window.
         val deletes = drainDeletes()
@@ -141,7 +142,8 @@ class OutboxSync(private val app: EternApplication) {
         val personalityReport = syncPersonality()
         val transcript = pullTranscript()
         val pull = pullWindow()
-        return SyncOutcome(report, pull, memoryReport, personalityReport, transcript, deletes)
+        val journalReport = syncJournal()
+        return SyncOutcome(report, pull, memoryReport, personalityReport, transcript, deletes, journalReport)
     }
 
     /**
@@ -276,6 +278,28 @@ class OutboxSync(private val app: EternApplication) {
         }
     }
 
+    /**
+     * Mirrors the desktop's Journal folder into the phone sandbox so the edge
+     * model can `list_dir`/`read_file`/`grep` the digests while offline.
+     *
+     * One request per entry keeps the existing gateway endpoints as the only
+     * journal API — the whole list re-mirrors on every sync, so entries renamed
+     * or deleted at home cannot linger here.
+     */
+    private suspend fun syncJournal(): JournalSyncReport {
+        val device = prefs.device ?: return JournalSyncReport(error = "not paired")
+        return try {
+            val listing = gateway.get(PATH_JOURNAL_LIST, device)
+            val count = journal.apply(listing) { name ->
+                JSONObject(gateway.getJournalEntry(device, name)).optString("content")
+            }
+            Log.i(TAG, "journal mirror installed: $count entr(ies)")
+            JournalSyncReport(count = count)
+        } catch (e: Exception) {
+            JournalSyncReport(error = describe(e))
+        }
+    }
+
     suspend fun syncPersonality(): PersonalitySyncReport {
         val device = prefs.device ?: return PersonalitySyncReport("not paired")
         return try {
@@ -348,6 +372,11 @@ class OutboxSync(private val app: EternApplication) {
         data class Error(val message: String) : TranscriptPull()
     }
 
+    /** Outcome of mirroring the desktop journal into the phone sandbox. */
+    data class JournalSyncReport(val count: Int = 0, val error: String? = null) {
+        val ok: Boolean get() = error == null
+    }
+
     data class SyncOutcome(
         val flush: FlushReport,
         val window: WindowPull?,
@@ -355,6 +384,7 @@ class OutboxSync(private val app: EternApplication) {
         val personality: PersonalitySyncReport?,
         val transcript: TranscriptPull?,
         val deletes: DeletesReport? = null,
+        val journal: JournalSyncReport? = null,
     )
 
     /** Outcome of replaying the offline delete queue. */
@@ -396,6 +426,7 @@ class OutboxSync(private val app: EternApplication) {
         const val PATH_PERSONALITY_SYNC = "/etern/personality/sync"
         const val PATH_CLEAR = "/etern/history/clear"
         const val PATH_DELETE_TURN = "/etern/history/turn/delete"
+        const val PATH_JOURNAL_LIST = "/etern/journal"
         const val DEFAULT_EDGE_CTX = 8192L
         const val DEFAULT_RESPONSE_RESERVE = 700L
         const val DEFAULT_EDGE_OVERHEAD = 400L

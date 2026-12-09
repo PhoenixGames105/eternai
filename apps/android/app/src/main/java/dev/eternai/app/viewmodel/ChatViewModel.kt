@@ -1429,8 +1429,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         // Delivered online: the desktop already has this turn in its store, so hand over
-        // anything else still queued behind it.
+        // anything else still queued behind it. This is the steady path that keeps
+        // the offline journal mirror fresh, not just the manual Sync button.
         if (reply?.engine == "high_power" && reply.finish == Finish.Stop) {
+            viewModelScope.launch(Dispatchers.IO) { eternApp.syncNow() }
+        }
+
+        // Journal browsing serves the same sandbox the edge model reads, so
+        // refresh the local mirror on open when the desktop is unreachable.
+        if (eternApp.prefs.device != null) {
             viewModelScope.launch(Dispatchers.IO) { eternApp.syncNow() }
         }
 
@@ -1490,10 +1497,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 withTranscript
             }
         }
-        return when (val w = outcome.window) {
+        val withWindow = when (val w = outcome.window) {
             is OutboxSync.WindowPull.Installed -> withDeletes + ", window " + w.installed + "/" + w.proposed + " turn(s)"
             is OutboxSync.WindowPull.Error -> withDeletes + ", window failed: " + w.message
             null -> withDeletes
+        }
+        return when (val journal = outcome.journal) {
+            null -> withWindow
+            else -> withWindow + (journal.error?.let { ", journal sync failed: $it" } ?: ", journal ${journal.count} entr(ies)")
         }
     }
 

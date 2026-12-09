@@ -59,7 +59,8 @@ PLAN.md          The full design document (architecture, budgets, decisions)
   desktop, the `Pictures/eternAI` gallery folder on Android.
 - **Journal:** daily (and sync) summaries live as text files in `Journal/`.
   Browse, read, and delete them from the desktop **Journal** tab or the Android
-  app's **Settings → Journal**.
+  app's **Settings → Journal**. Every sync mirrors the whole journal into the
+  phone's sandbox, so the edge model can `grep` and read digests offline.
 - **Memory editor:** `memory/MEMORY.md` — the companion's long-term memory — is
   readable and editable in the desktop **Settings → Memory** section and the
   Android app's **Settings → Memory** page. Saves keep a dated backup.
