@@ -35,6 +35,8 @@ import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.layout.ContentScale
 import dev.eternai.app.engine.ImageRefs
 import androidx.compose.material3.Icon
@@ -1891,21 +1893,34 @@ private fun MessageImage(
     }
 }
 
-/** Tap a picture to see it full width; tap again, or outside, to close. */
+/**
+ * Tap a picture to see it fill the screen; tap anywhere to close.
+ *
+ * Full-screen rather than an AlertDialog: generated pictures are often small
+ * (512–1024 px), and an AlertDialog widths-constraining the content leaves them
+ * looking like thumbnails. The scrim swallows taps, so any tap dismisses.
+ */
 @Composable
 private fun ImageDialog(bitmap: android.graphics.Bitmap, onDismiss: () -> Unit) {
-    AlertDialog(
+    Dialog(
         onDismissRequest = onDismiss,
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
-        text = {
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.92f))
+                .pointerInput(Unit) { detectTapGestures(onTap = { onDismiss() }) },
+            contentAlignment = Alignment.Center,
+        ) {
             Image(
                 bitmap = bitmap.asImageBitmap(),
                 contentDescription = null,
                 contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxSize(),
             )
-        },
-    )
+        }
+    }
 }
 
 /**
