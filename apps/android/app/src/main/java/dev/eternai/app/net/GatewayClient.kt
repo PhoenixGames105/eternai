@@ -324,7 +324,14 @@ class GatewayClient(private val prefs: Prefs) {
         try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    throw GatewayException(resp.code, "chat failed: HTTP ${resp.code}")
+                    // The engine words every failure it raises ("request exceeds the
+                    // context window", vision errors, bad tool shape); discarding the
+                    // body left the phone with a bare "HTTP 400" and no way to act.
+                    val detail = runCatching { resp.body?.string().orEmpty().take(300) }.getOrDefault("")
+                    throw GatewayException(
+                        resp.code,
+                        "chat failed: HTTP ${resp.code}" + detail.replace('\n', ' ').let { if (it.isBlank()) "" else ": $it" },
+                    )
                 }
                 val source = resp.body?.source()
                     ?: throw GatewayException(message = "chat returned no body")
