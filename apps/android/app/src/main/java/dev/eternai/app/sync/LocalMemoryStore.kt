@@ -58,6 +58,23 @@ internal class LocalMemoryStore(private val file: File) {
         return merged
     }
 
+    /**
+     * Replaces the local file with a user-authored save.
+     *
+     * A save is authoritative, unlike [merge]: the whole point of editing is
+     * being able to change or delete lines, and the append-only merge would
+     * resurrect them from the local copy on the next sync (the phone pushes
+     * its local file, the gateway unions it back into the canonical memory).
+     */
+    @Synchronized
+    fun replace(content: String) {
+        val parent = file.parentFile
+        check(parent == null || parent.isDirectory || parent.mkdirs()) {
+            "could not create memory directory: ${parent?.absolutePath}"
+        }
+        file.writeText(content, Charsets.UTF_8)
+    }
+
     private companion object {
         const val MEMORY_CAP_TOKENS = 2_000
     }

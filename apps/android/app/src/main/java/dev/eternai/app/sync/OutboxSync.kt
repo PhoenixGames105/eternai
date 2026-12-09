@@ -131,6 +131,20 @@ class OutboxSync(private val app: EternApplication) {
         }
     }
 
+    /**
+     * Installs a user-authored MEMORY.md save.
+     *
+     * The local mirror is *replaced*, not merged: an editor save is meant to
+     * be authoritative, and the append-only merge would resurrect edited-out
+     * lines from the local copy on the next sync (the phone pushes its local
+     * file and the gateway unions it into the canonical memory). The next
+     * sync sends the replaced file up, so the desktop sees the save from both
+     * sides and nothing comes back.
+     */
+    fun saveMemory(content: String) {
+        memory.replace(content)
+    }
+
     /** Flush then pull: the whole reconnect handshake in one call. */
     suspend fun syncNow(): SyncOutcome {
         val report = flush()

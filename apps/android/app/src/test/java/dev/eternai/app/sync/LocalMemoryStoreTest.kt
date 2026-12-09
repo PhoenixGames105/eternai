@@ -37,4 +37,30 @@ class LocalMemoryStoreTest {
         assertTrue(error?.message.orEmpty().contains("exceeding the 2000 token cap"))
         assertEquals(before, file.readText())
     }
+
+    @Test
+    fun replaceIsAuthoritativeAndDropsOldLines() {
+        val file = File(temporaryFolder.newFolder("memory"), "MEMORY.md")
+        val memory = LocalMemoryStore(file)
+        memory.merge("- old fact\n- edit me\n")
+
+        memory.replace("- old fact\n- edited\n")
+
+        assertEquals("- old fact\n- edited\n", file.readText())
+        assertEquals("- old fact\n- edited\n", memory.read())
+        // A later merge still appends; it no longer sees "edit me" anywhere.
+        memory.merge("- new fact\n")
+        assertEquals("- old fact\n- edited\n- new fact\n", memory.read())
+    }
+
+    @Test
+    fun replaceCreatesTheParentDirectory() {
+        val folder = temporaryFolder.newFolder("memory-parent")
+        val file = File(folder, "nested/MEMORY.md")
+        val memory = LocalMemoryStore(file)
+
+        memory.replace("- fact\n")
+
+        assertEquals("- fact\n", file.readText())
+    }
 }

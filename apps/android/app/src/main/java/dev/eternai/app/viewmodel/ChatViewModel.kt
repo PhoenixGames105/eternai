@@ -1185,7 +1185,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { eternApp.gateway.putMemory(device, content) }
                 .onSuccess {
                     val obj = org.json.JSONObject(it)
-                    memoryDraft = obj.optString("content")
+                    val saved = obj.optString("content")
+                    memoryDraft = saved
+                    // The local mirror feeds the next sync back to the
+                    // gateway; keeping it at the saved text stops the
+                    // append-only merge from resurrecting edited-out lines.
+                    eternApp.sync.saveMemory(saved)
                     _ui.update {
                         it.copy(
                             memorySaving = false,
