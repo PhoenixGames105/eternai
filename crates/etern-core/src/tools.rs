@@ -233,11 +233,15 @@ pub fn desktop_tools() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: tool::READ_FILE,
-            description: "Read a UTF-8 text file from a permitted directory.",
+            description: "Read a UTF-8 text file from a permitted directory, or a line range of it \
+                          (start_line/end_line). Use `grep` first to find which lines matter, then \
+                          read just those lines instead of the whole file when it is large.",
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Path relative to the sandbox root, e.g. 'Journal/2026-01-15.txt'."}
+                    "path": {"type": "string", "description": "Path relative to the sandbox root, e.g. 'Journal/2026-01-15.txt'."},
+                    "start_line": {"type": "integer", "minimum": 1, "description": "First line to read, 1-based (inclusive). Omit to read from the beginning."},
+                    "end_line": {"type": "integer", "minimum": 1, "description": "Last line to read, 1-based (inclusive). Omit or 0 to read to the end of the file."}
                 },
                 "required": ["path"]
             }),
@@ -293,7 +297,8 @@ pub fn desktop_tools() -> Vec<ToolSpec> {
             name: tool::GREP,
             description: "Search file contents for a plain-text pattern inside the allowed directory. \
                           Returns matching lines with file path and line number. Use an empty path to \
-                          search the whole allowed directory.",
+                          search the whole allowed directory. Follow up with `read_file` using \
+                          start_line/end_line around a hit to read the surrounding context.",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -715,31 +720,24 @@ impl ImageGenerator for UnavailableImageGenerator {
 // MEMORY.md (the `remember` target)
 // ---------------------------------------------------------------------------
 
-/// Default cap on `MEMORY.md`, in tokens (PLAN §12 guardrail 3).
-pub const MEMORY_CAP_TOKENS: usize = 2_000;
-
 /// Append-only durable memory. `remember` can add a stamped line but never
-/// delete or rewrite; when the cap is reached it refuses and tells the model to
-/// consolidate. The consolidation primitive ([`MemoryStore::consolidate`]) is
-/// what rewrites, and it always keeps a dated `.bak` first.
+/// delete or rewrite; the file may grow without bound — models read it via
+/// `read_file` line ranges or `grep` rather than loading all of it into
+/// context. The consolidation primitive ([`MemoryStore::consolidate`]) is what
+/// rewrites, and it always keeps a dated `.bak` first.
 #[derive(Debug, Clone)]
 pub struct MemoryStore {
     dir: PathBuf,
     path: PathBuf,
-    cap_tokens: usize,
 }
 
 impl MemoryStore {
     /// Memory lives at `<root>/memory/MEMORY.md`.
     pub fn new(root: &Path) -> CoreResult<Self> {
-        Self::with_cap(root, MEMORY_CAP_TOKENS)
-    }
-
-    pub fn with_cap(root: &Path, cap_tokens: usize) -> CoreResult<Self> {
         let dir = root.join("memory");
         std::fs::create_dir_all(&dir).map_err(|e| CoreError::io(dir.display().to_string(), e))?;
         let path = dir.join("MEMORY.md");
-        Ok(MemoryStore { dir, path, cap_tokens })
+        Ok(MemoryStore { dir, path })
     }
 
     pub fn path(&self) -> &Path {
@@ -756,8 +754,8 @@ impl MemoryStore {
     }
 
     /// Merges newline-delimited facts from another device without replacing
-    /// existing memory. Exact duplicate lines are ignored, and the same cap
-    /// used by `remember` applies to the merged result.
+    /// existing memory. Exact duplicate lines are ignored. No cap: the file
+    /// may grow as needed.
     pub fn merge(&self, incoming: &str) -> CoreResult<String> {
         let current = self.read()?;
         let mut seen: HashSet<String> = current
@@ -784,13 +782,6 @@ impl MemoryStore {
             merged.push_str(line);
             merged.push('\n');
         }
-        let tokens = CharDivFour.count(&merged);
-        if tokens > self.cap_tokens {
-            return Err(CoreError::Budget(format!(
-                "merged memory would use {tokens} tokens, exceeding the {} token cap",
-                self.cap_tokens
-            )));
-        }
 
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
@@ -812,9 +803,9 @@ impl MemoryStore {
         Ok(CharDivFour.count(&self.read()?))
     }
 
-    /// Appends one stamped fact. Returns [`AppendOutcome::AtCap`] (writing
-    /// nothing) if the append would exceed the cap — the model must consolidate
-    /// rather than have its memory silently truncated.
+    /// Appends one stamped fact. Returns [`AppendOutcome::Empty`] for empty
+    /// facts, otherwise [`AppendOutcome::Appended`]. The file may grow without
+    /// bound.
     pub fn append(
         &self,
         fact: &str,
@@ -829,9 +820,6 @@ impl MemoryStore {
         let line = format!("- [{}] ({model} turn={turn_id}) {fact}\n", format_stamp(now_ms));
         let current = self.read()?;
         let prospective = CharDivFour.count(&(current.clone() + &line));
-        if prospective > self.cap_tokens && !current.is_empty() {
-            return Ok(AppendOutcome::AtCap { tokens: CharDivFour.count(&current), cap: self.cap_tokens });
-        }
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
@@ -872,7 +860,6 @@ impl MemoryStore {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppendOutcome {
     Appended { line: String, tokens: usize },
-    AtCap { tokens: usize, cap: usize },
     Empty,
 }
 
@@ -1001,20 +988,56 @@ impl ToolRuntime {
     }
 
     fn read_file(&self, args: &Value) -> Result<ToolResult, ToolError> {
+        let start_line = arg_u64(args, "start_line");
+        let end_line = arg_u64(args, "end_line");
         let path = self.sandbox.resolve(arg_str(args, "path"))
             .map_err(ToolError::sandbox)?;
         let bytes = std::fs::read(&path).map_err(|e| ToolError::execution(format!("{}: {e}", path.display())))?;
-        const MAX_BYTES: u64 = 256 * 1024;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(ToolError::execution(format!(
-                "file is {} bytes, over the {} byte read limit",
-                bytes.len(),
-                MAX_BYTES
-            )));
-        }
-        let content = String::from_utf8(bytes)
+        let len = bytes.len() as u64;
+        let full = String::from_utf8(bytes)
             .map_err(|_| ToolError::execution("file is not valid UTF-8 text"))?;
-        Ok(ToolResult::new(json!({ "path": display_rel(&self.sandbox, &path), "content": content })))
+        let total_lines = full.lines().count();
+
+        let (content, meta) = match (start_line, end_line) {
+            (None, None) | (None, Some(0)) | (Some(0), _) => {
+                const MAX_BYTES: u64 = 256 * 1024;
+                if len > MAX_BYTES {
+                    return Err(ToolError::execution(format!(
+                        "file is {len} bytes ({total_lines} lines), over the {} byte whole-file \
+                         read limit. Pass start_line and end_line to read a slice of it instead.",
+                        MAX_BYTES
+                    )));
+                }
+                (full.clone(), json!({ "lines_returned": total_lines, "total_lines": total_lines }))
+            }
+            _ => {
+                let start = start_line.unwrap_or(1).max(1) as usize;
+                let end = if end_line.unwrap_or(0) == 0 {
+                    total_lines
+                } else {
+                    end_line.unwrap() as usize
+                };
+                if start > total_lines {
+                    return Err(ToolError::execution(format!(
+                        "start_line {start} is past the end of the file ({total_lines} lines)"
+                    )));
+                }
+                let end = end.max(start).min(total_lines);
+                let slice = full
+                    .lines()
+                    .skip(start - 1)
+                    .take(end - start + 1)
+                    .collect::<Vec<&str>>()
+                    .join("\n");
+                (slice, json!({ "lines_returned": end - start + 1, "start_line": start, "end_line": end, "total_lines": total_lines }))
+            }
+        };
+
+        let mut out = json!({ "path": display_rel(&self.sandbox, &path), "content": content });
+        out.as_object_mut()
+            .expect("json object")
+            .extend(meta.as_object().expect("json object").clone());
+        Ok(ToolResult::new(out))
     }
 
     fn write_file(&self, args: &Value) -> Result<ToolResult, ToolError> {
@@ -1295,12 +1318,6 @@ impl ToolRuntime {
                 "line": line,
                 "memory_tokens": tokens
             }))),
-            Ok(AppendOutcome::AtCap { tokens, cap }) => Ok(ToolResult::new(json!({
-                "status": "memory_at_cap",
-                "memory_tokens": tokens,
-                "cap": cap,
-                "note": "MEMORY.md is full. Consolidate it (merge and drop stale facts) before adding more; do not expect this fact to be saved until you do."
-            }))),
             Ok(AppendOutcome::Empty) => Err(ToolError::validation("fact is empty")),
             Err(e) => Err(ToolError::execution(e.to_string())),
         }
@@ -1309,6 +1326,15 @@ impl ToolRuntime {
 
 fn arg_str<'a>(args: &'a Value, key: &str) -> &'a str {
     args.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// Reads an optional positive integer argument; 0 and invalid types read as
+/// absent so callers can treat `0`/missing the same way.
+fn arg_u64(args: &Value, key: &str) -> Option<u64> {
+    match args.get(key).and_then(Value::as_u64) {
+        Some(0) | None => None,
+        Some(n) => Some(n),
+    }
 }
 
 /// `YYYYMMDD-HHMMSS` in local time, for generated filenames that sort
@@ -1656,6 +1682,62 @@ mod tests {
     }
 
     #[test]
+    fn read_file_line_range_returns_slice_and_metadata() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = runtime(tmp.path(), DeviceProfile::Desktop);
+        let now = 1_700_000_000_000i64;
+        rt.execute(
+            tool::WRITE_FILE,
+            &json!({"path": "Journal/a.txt", "content": "one\ntwo\nthree\nfour\n"}),
+            "test-model",
+            "turn-1",
+            now,
+        )
+        .unwrap();
+
+        let out = rt
+            .execute(tool::READ_FILE, &json!({"path": "Journal/a.txt", "start_line": 2, "end_line": 3}), "m", "t", now)
+            .unwrap();
+        assert_eq!(out.content["content"], "two\nthree");
+        assert_eq!(out.content["start_line"], 2);
+        assert_eq!(out.content["end_line"], 3);
+        assert_eq!(out.content["total_lines"], 4);
+        assert_eq!(out.content["lines_returned"], 2);
+
+        // end_line past EOF clamps; start_line-only reads to the end.
+        let out = rt
+            .execute(tool::READ_FILE, &json!({"path": "Journal/a.txt", "start_line": 4, "end_line": 99}), "m", "t", now)
+            .unwrap();
+        assert_eq!(out.content["content"], "four");
+        assert_eq!(out.content["end_line"], 4);
+
+        let out = rt
+            .execute(tool::READ_FILE, &json!({"path": "Journal/a.txt", "start_line": 3}), "m", "t", now)
+            .unwrap();
+        assert_eq!(out.content["content"], "three\nfour");
+    }
+
+    #[test]
+    fn read_file_range_beyond_eof_is_error_and_start_past_eof_is_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = runtime(tmp.path(), DeviceProfile::Desktop);
+        let now = 1_700_000_000_000i64;
+        rt.execute(
+            tool::WRITE_FILE,
+            &json!({"path": "Journal/a.txt", "content": "one\ntwo\n"}),
+            "test-model",
+            "turn-1",
+            now,
+        )
+        .unwrap();
+        let err = rt
+            .execute(tool::READ_FILE, &json!({"path": "Journal/a.txt", "start_line": 5}), "m", "t", now)
+            .unwrap_err();
+        assert_eq!(err.kind, ToolErrorKind::Execution);
+        assert!(err.message.contains("past the end"), "err was {}", err.message);
+    }
+
+    #[test]
     fn write_file_refuses_memory_md() {
         let tmp = tempfile::TempDir::new().unwrap();
         let rt = runtime(tmp.path(), DeviceProfile::Desktop);
@@ -1893,17 +1975,16 @@ mod tests {
     }
 
     #[test]
-    fn memory_cap_refuses_further_appends() {
+    fn memory_append_never_refuses() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = MemoryStore::with_cap(tmp.path(), 20).unwrap();
-        // First append always lands (memory was empty).
-        let first = store.append("first fact here", "m", "t1", 0).unwrap();
-        assert!(matches!(first, AppendOutcome::Appended { .. }));
-        // A second append that would exceed the cap is refused, nothing written.
-        let second = store.append("a much longer second fact that pushes past the tiny cap", "m", "t2", 0).unwrap();
-        assert!(matches!(second, AppendOutcome::AtCap { .. }), "got {second:?}");
-        // The refused fact is not in the file.
-        assert!(!store.read().unwrap().contains("much longer"));
+        let store = MemoryStore::new(tmp.path()).unwrap();
+        for i in 0..50 {
+            let out = store
+                .append(&format!("fact number {i} that keeps going and going"), "m", "t", 0)
+                .unwrap();
+            assert!(matches!(out, AppendOutcome::Appended { .. }), "got {out:?}");
+        }
+        assert!(store.read().unwrap().contains("fact number 49"));
     }
 
     #[test]
@@ -1936,14 +2017,14 @@ mod tests {
     }
 
     #[test]
-    fn memory_merge_refuses_to_exceed_the_cap_without_losing_existing_facts() {
+    fn memory_merge_growth_is_unbounded() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = MemoryStore::with_cap(tmp.path(), 8).unwrap();
+        let store = MemoryStore::new(tmp.path()).unwrap();
         store.merge("- existing fact\n").unwrap();
-
-        let error = store.merge(&format!("- {}\n", "x".repeat(40))).unwrap_err();
-        assert!(error.to_string().contains("exceeding the 8 token cap"));
-        assert_eq!(store.read().unwrap(), "- existing fact\n");
+        let big = format!("- {}\n", "x".repeat(4_000));
+        let merged = store.merge(&big).unwrap();
+        assert!(merged.contains("existing fact"));
+        assert!(store.read().unwrap().contains(&"x".repeat(4_000)));
     }
 
     // -- generate_image -----------------------------------------------------

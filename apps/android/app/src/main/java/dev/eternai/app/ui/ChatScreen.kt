@@ -1275,8 +1275,9 @@ private fun MemorySection(vm: ChatViewModel, ui: ChatViewModel.UiState) {
         Text(
             "The companion's long-term memory file (MEMORY.md). The model " +
                 "appends facts with its remember tool; you can edit it here. " +
-                "Saves keep a dated backup of the previous version and are " +
-                "capped, like everything the model writes.",
+                "Saves keep a dated backup of the previous version. The file " +
+                "may grow without limit — the model reads it by grep and line " +
+                "ranges instead of loading all of it.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

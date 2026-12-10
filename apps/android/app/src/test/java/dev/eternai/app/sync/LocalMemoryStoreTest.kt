@@ -26,16 +26,16 @@ class LocalMemoryStoreTest {
     }
 
     @Test
-    fun refusesAnOverCapMergeWithoutChangingTheFile() {
+    fun mergeAcceptsGrowthPastTheOldCap() {
         val file = File(temporaryFolder.newFolder("memory"), "MEMORY.md")
         val memory = LocalMemoryStore(file)
         memory.merge("- existing fact\n")
-        val before = file.readText()
 
-        val error = runCatching { memory.merge("- ${"x".repeat(9000)}\n") }.exceptionOrNull()
+        val merged = memory.merge("- ${"x".repeat(9000)}\n")
 
-        assertTrue(error?.message.orEmpty().contains("exceeding the 2000 token cap"))
-        assertEquals(before, file.readText())
+        assertTrue(merged.contains("- existing fact\n"))
+        assertTrue(merged.contains("x".repeat(9000)))
+        assertTrue(file.readText().contains("x".repeat(9000)))
     }
 
     @Test

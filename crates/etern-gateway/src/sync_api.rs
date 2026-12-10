@@ -45,7 +45,9 @@ use crate::AppState;
 /// the newest that fit an 8k budget, so a few hundred is plenty headroom for
 /// short turns without letting a client force an unbounded scan.
 const MAX_WINDOW_CANDIDATES: usize = 500;
-const MAX_MEMORY_SYNC_BYTES: usize = 64 * 1024;
+/// MEMORY.md is no longer size-capped, so this only bounds a pathological
+/// request body — merge is a union of lines and grows the file, never replaces.
+const MAX_MEMORY_SYNC_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PERSONALITY_CHARS: usize = 2000;
 const MAX_PERSONALITY_BYTES: usize = 8 * 1024;
 const SYNC_SEQ_RETRIES: usize = 8;
@@ -865,7 +867,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_sync_reports_cap_conflicts_without_overwriting_memory() {
+    async fn memory_sync_merges_even_far_past_the_old_cap() {
         let (state, _) = test_state(Some("owner"));
         let path = state.cfg.tool_root.join("memory").join("MEMORY.md");
         std::fs::write(&path, "- existing fact\n").unwrap();
@@ -874,12 +876,14 @@ mod tests {
             app(state.clone()),
             "/etern/memory/sync",
             Some("owner"),
-            serde_json::to_vec(&json!({"content": format!("- {}\n", "x".repeat(9000))})).unwrap(),
+            serde_json::to_vec(&json!({"content": format!("- {}\n", "x".repeat(9_000))})).unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert!(body["error"]["message"].as_str().unwrap().contains("exceeding"));
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "- existing fact\n");
+        assert_eq!(status, StatusCode::OK);
+        let merged = body["content"].as_str().unwrap();
+        assert!(merged.contains("- existing fact\n"));
+        assert!(merged.contains(&"x".repeat(9_000)));
+        assert!(std::fs::read_to_string(path).unwrap().contains(&"x".repeat(9_000)));
     }
 
     #[tokio::test]

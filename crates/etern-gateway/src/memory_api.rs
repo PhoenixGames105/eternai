@@ -4,8 +4,7 @@
 //! be added from whichever device is at hand. A user rewrite goes through
 //! [`MemoryStore::consolidate`], which keeps the append-only guardrail intact
 //! for a human edit: the previous file is backed up as a dated `.md.bak`
-//! before the new text lands, and a rewrite over the token cap is rejected
-//! rather than silently truncated.
+//! before the new text lands.
 
 use std::sync::Arc;
 
@@ -18,8 +17,7 @@ use serde_json::json;
 
 use crate::auth;
 use crate::AppState;
-use etern_core::{CoreError, MemoryStore, MEMORY_CAP_TOKENS};
-use etern_core::budget::{CharDivFour, TokenCounter};
+use etern_core::{CoreError, MemoryStore};
 
 /// Body of `PUT /etern/memory`.
 #[derive(Debug, Deserialize)]
@@ -56,7 +54,7 @@ async fn read(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respons
 }
 
 /// Replaces `memory/MEMORY.md` with user-authored text, backing up the old
-/// file first. Refuses anything over the shared token cap.
+/// file first.
 async fn write(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -86,16 +84,6 @@ async fn write(
     let content = request.content;
     let result = tokio::task::spawn_blocking(move || {
         let store = MemoryStore::new(&root)?;
-        // `consolidate` is the model's primitive and rewrites blindly; a user
-        // edit must respect the same cap `remember` enforces, so it is checked
-        // here before the (backed-up) rewrite lands. Same estimator as the
-        // append path.
-        let estimate = CharDivFour.count(&content);
-        if estimate > MEMORY_CAP_TOKENS {
-            return Err(CoreError::Budget(format!(
-                "memory would exceed the {MEMORY_CAP_TOKENS}-token cap (~{estimate} tokens); consolidate instead of rewriting"
-            )));
-        }
         let backup = store.consolidate(&content, now)?;
         Ok::<_, CoreError>((store.read()?, store.token_count()?, backup))
     })
@@ -256,17 +244,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_over_the_cap_is_rejected_and_keeps_the_old_text() {
+    async fn write_accepts_memory_past_the_old_cap() {
         let dir = temp_dir("cap");
         let root = dir.join("root");
         let state = state_with_root(None, &dir, &root);
         std::fs::create_dir_all(state.cfg.tool_root.join("memory")).unwrap();
-        // One token-sized word repeated past the 2k cap.
+        // Far past the old 2k-token cap; rewrites are no longer size-limited.
         let huge = format!("{}\n", "word ".repeat(3_000));
 
-        let (status, body) = put(app_with(state), &huge).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(body["error"]["type"], "memory_write_failed");
+        let (status, _) = put(app_with(state), &huge).await;
+        assert_eq!(status, StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

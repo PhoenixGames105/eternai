@@ -11,7 +11,7 @@ internal class LocalMemoryStore(private val file: File) {
 
     /**
      * Adds only new lines from the desktop. Existing local facts are never
-     * replaced, and a merge that exceeds the shared memory cap is rejected.
+     * replaced. No cap: memory may grow as the file needs.
      */
     @Synchronized
     fun merge(incoming: String): String {
@@ -33,11 +33,6 @@ internal class LocalMemoryStore(private val file: File) {
                 append(it)
                 append('\n')
             }
-        }
-        val codePoints = merged.codePointCount(0, merged.length)
-        val tokens = (codePoints + 3) / 4
-        check(tokens <= MEMORY_CAP_TOKENS) {
-            "merged memory would use $tokens tokens, exceeding the $MEMORY_CAP_TOKENS token cap"
         }
 
         val parent = file.parentFile
@@ -73,9 +68,5 @@ internal class LocalMemoryStore(private val file: File) {
             "could not create memory directory: ${parent?.absolutePath}"
         }
         file.writeText(content, Charsets.UTF_8)
-    }
-
-    private companion object {
-        const val MEMORY_CAP_TOKENS = 2_000
     }
 }
