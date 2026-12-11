@@ -341,6 +341,14 @@ class Prefs(context: Context) {
             .putInt(KEY_OUTREACH_QUIET_END, value.coerceIn(0, 23))
             .apply()
 
+    /**
+     * Test mode: the worker ignores the deadline/quiet/idle gates and fires on
+     * every wake (every ~30 minutes). Off by default; a testing-only shortcut.
+     */
+    var outreachTestMode: Boolean
+        get() = sp.getBoolean(KEY_OUTREACH_TEST_MODE, false)
+        set(value) = sp.edit().putBoolean(KEY_OUTREACH_TEST_MODE, value).apply()
+
     fun forget() {
         device = null
         host = null
@@ -382,6 +390,7 @@ class Prefs(context: Context) {
         const val KEY_OUTREACH_MIN_GAP_HOURS = "outreach_min_gap_hours"
         const val KEY_OUTREACH_QUIET_START = "outreach_quiet_start"
         const val KEY_OUTREACH_QUIET_END = "outreach_quiet_end"
+        const val KEY_OUTREACH_TEST_MODE = "outreach_test_mode"
 
         const val DEFAULT_OUTREACH_IDLE_HOURS = 4
         const val MAX_OUTREACH_IDLE_HOURS = 24

@@ -1381,6 +1381,30 @@ private fun CheckInsSection(vm: ChatViewModel, ui: ChatViewModel.UiState) {
          ) {
              Text("Test check-in now")
          }
+         Spacer(Modifier.height(12.dp))
+         Row(
+             Modifier.fillMaxWidth(),
+             verticalAlignment = Alignment.CenterVertically,
+         ) {
+             Column(Modifier.weight(1f)) {
+                 Text("Test mode", style = MaterialTheme.typography.bodyMedium)
+                 Text(
+                     if (ui.outreachTestMode) {
+                         "On — a check-in arrives on every wake (~30 min). " +
+                             "Turn off when done testing, or greetings will keep coming."
+                     } else {
+                         "Fires a check-in on every wake for faster testing. " +
+                             "A check-in will arrive immediately when enabled."
+                     },
+                     style = MaterialTheme.typography.bodySmall,
+                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                 )
+             }
+             Switch(
+                 checked = ui.outreachTestMode,
+                 onCheckedChange = { vm.setOutreachTestMode(it) },
+             )
+         }
          Text(
              "Skips the timer and quiet hours; requires an open pairing and a " +
                  "reachable desktop. The greeting still lands in the chat.",

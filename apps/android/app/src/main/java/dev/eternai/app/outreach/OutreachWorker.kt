@@ -68,9 +68,13 @@ class OutreachWorker(
             // A forced run (Settings > Test check-in now) skips the deadline,
             // quiet hours, and the idle gate; only pairing and reachability apply.
             val forced = inputData.getBoolean(KEY_FORCED, false)
+            // Test mode is a standing forced run: every wake checks in until the
+            // tester turns it off.
+            val testMode = prefs.outreachTestMode
+            val skipGates = forced || testMode
 
             val now = System.currentTimeMillis()
-            if (!forced && !isDue(prefs.outreachDeadlineMs, now)) {
+            if (!skipGates && !isDue(prefs.outreachDeadlineMs, now)) {
                 // Not time yet: keep the deadline, check again next wake.
                 Log.i(TAG, "wake: not due (deadline ${prefs.outreachDeadlineMs}, now $now)")
                 return@withContext Result.success()
@@ -83,7 +87,7 @@ class OutreachWorker(
 
             // Due but not allowed (quiet hours or busy): push the deadline out
             // rather than re-firing every 30-minute wake until the window opens.
-            if (!forced && (quiet || !idleEnough)) {
+            if (!skipGates && (quiet || !idleEnough)) {
                 Log.i(TAG, "wake: blocked by gates (quiet=$quiet idleEnough=$idleEnough)")
                 prefs.outreachDeadlineMs = rollDeadline(now, prefs.outreachMinGapHours)
                 return@withContext Result.success()
@@ -97,13 +101,13 @@ class OutreachWorker(
             } catch (e: Exception) {
                 // Any gateway or network failure: silent reset, edge model untouched.
                 Log.i(TAG, "outreach skipped: ${e.message}")
-                if (!forced) {
+                if (!skipGates) {
                     prefs.outreachDeadlineMs = rollDeadline(System.currentTimeMillis(), prefs.outreachMinGapHours)
                 }
                 return@withContext Result.success()
             }
 
-            if (!forced) {
+            if (!skipGates) {
                 // A delivered (or empty) greeting still consumes the window: the
                 // deadline is per outreach, not per delivery attempt.
                 prefs.outreachDeadlineMs = rollDeadline(System.currentTimeMillis(), prefs.outreachMinGapHours)

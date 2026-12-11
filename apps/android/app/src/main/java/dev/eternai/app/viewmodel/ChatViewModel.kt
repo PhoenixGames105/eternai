@@ -113,6 +113,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             outreachMinGapHours = prefs.outreachMinGapHours,
             outreachQuietStartHour = prefs.outreachQuietStartHour,
             outreachQuietEndHour = prefs.outreachQuietEndHour,
+            outreachTestMode = prefs.outreachTestMode,
             edgeThinking = prefs.edgeThinking,
             remoteThinking = prefs.remoteThinking,
             remoteReasoningEffort = prefs.remoteReasoningEffort,
@@ -233,6 +234,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val outreachQuietStartHour: Int = Prefs.DEFAULT_QUIET_START_HOUR,
         /** Device-local hour greetings resume. */
         val outreachQuietEndHour: Int = Prefs.DEFAULT_QUIET_END_HOUR,
+        /** True while testing: every wake checks in, gates ignored. */
+        val outreachTestMode: Boolean = false,
         /** False when the device ships no recogniser; a dead mic button is worse than none. */
         val voiceAvailable: Boolean = true,
         val importing: ImportProgress? = null,
@@ -1079,6 +1082,24 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val value = hour.coerceIn(0, 23)
         prefs.outreachQuietStartHour = value
         _ui.update { it.copy(outreachQuietStartHour = value) }
+    }
+
+    /** Test mode: fires a check-in on every wake (~30 min), gates ignored. */
+    fun setOutreachTestMode(enabled: Boolean) {
+        prefs.outreachTestMode = enabled
+        _ui.update { it.copy(outreachTestMode = enabled) }
+        if (enabled) {
+            // Kick an immediate check-in so the tester sees it without waiting
+            // for the next scheduled wake.
+            OutreachWorker.runNow(getApplication())
+        } else {
+            // Re-arm a normal deadline so turning test mode off starts a fresh
+            // cadence rather than firing right away.
+            prefs.outreachDeadlineMs = OutreachWorker.rollDeadline(
+                System.currentTimeMillis(),
+                prefs.outreachMinGapHours,
+            )
+        }
     }
 
     /** Forces one check-in now, skipping the timer and gate (Settings test button). */
