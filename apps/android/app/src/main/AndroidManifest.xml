@@ -20,6 +20,11 @@
          still runs either way, so this is asked for, never required. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- Proactive outreach: Samsung/OneUI defers WorkManager jobs in Deep
+         Idle unless the app is exempted from battery optimization, which is
+         what makes check-in notifications land without opening the app. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
     <!-- Android 11+ package visibility: without this the platform speech
          recogniser is invisible and isRecognitionAvailable() returns false. -->
     <queries>

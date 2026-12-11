@@ -1,14 +1,19 @@
 ﻿package dev.eternai.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.eternai.app.data.Prefs
 import dev.eternai.app.ui.ChatScreen
 import dev.eternai.app.ui.EternAITheme
 import dev.eternai.app.viewmodel.ChatViewModel
@@ -27,6 +32,7 @@ class MainActivity : ComponentActivity() {
         // PairingClient (fresh pair); starting them here too would probe forever
         // on an unpaired install.
         requestNotificationPermissionIfNeeded()
+        requestBatteryExemptionIfNeeded()
         setContent {
             EternAITheme {
                 val vm: ChatViewModel = viewModel(key = "chat")
@@ -50,7 +56,37 @@ class MainActivity : ComponentActivity() {
         notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
+    /**
+     * Outreach notifications only arrive while the app is open unless the app is
+     * exempted from battery optimization: Samsung's Deep Idle defers WorkManager
+     * jobs otherwise. Shown once per install, and only after pairing (an
+     * unpaired install has nothing to wake for).
+     */
+    private fun requestBatteryExemptionIfNeeded() {
+        val prefs = getSharedPreferences("eternai", MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_BATTERY_PROMPTED, false)) return
+        if (!Prefs(this).paired) return
+        if (isIgnoringBatteryOptimizations()) {
+            prefs.edit().putBoolean(KEY_BATTERY_PROMPTED, true).apply()
+            return
+        }
+        prefs.edit().putBoolean(KEY_BATTERY_PROMPTED, true).apply()
+        @Suppress("BatteryLife")
+        runCatching {
+            startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                    .setData(Uri.parse("package:$packageName")),
+            )
+        }
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        val pm = getSystemService(PowerManager::class.java) ?: return true
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
     private companion object {
         const val KEY_NOTIF_PROMPTED = "notif_permission_prompted"
+        const val KEY_BATTERY_PROMPTED = "battery_permission_prompted"
     }
 }
