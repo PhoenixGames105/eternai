@@ -303,6 +303,16 @@ class Prefs(context: Context) {
     val paired: Boolean
         get() = device != null && !host.isNullOrBlank() && !certPin.isNullOrBlank()
 
+    /** Epoch millis of the last user-initiated turn; drives the outreach idle check. */
+    var lastUserActivityMs: Long
+        get() = sp.getLong(KEY_LAST_USER_ACTIVITY, 0L)
+        set(value) = sp.edit().putLong(KEY_LAST_USER_ACTIVITY, value).apply()
+
+    /** Epoch millis of the scheduled outreach; the worker only fires past it. */
+    var outreachDeadlineMs: Long
+        get() = sp.getLong(KEY_OUTREACH_DEADLINE, 0L)
+        set(value) = sp.edit().putLong(KEY_OUTREACH_DEADLINE, value).apply()
+
     fun forget() {
         device = null
         host = null
@@ -338,6 +348,8 @@ class Prefs(context: Context) {
         const val KEY_SPEAK_REPLIES = "speak_replies"
         const val KEY_PERSONALITY = "personality"
         const val KEY_PERSONALITY_UPDATED_AT = "personality_updated_at"
+        const val KEY_LAST_USER_ACTIVITY = "last_user_activity_ms"
+        const val KEY_OUTREACH_DEADLINE = "outreach_deadline_ms"
         const val DEFAULT_TLS_PORT = 8443L
         const val MAX_PERSONALITY_CHARS = 2000
 

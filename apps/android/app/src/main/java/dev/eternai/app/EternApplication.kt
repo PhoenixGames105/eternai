@@ -7,6 +7,7 @@ import dev.eternai.app.engine.LlamaEdgeEngine
 import dev.eternai.app.engine.ServerEdgeEngine
 import dev.eternai.app.net.GatewayClient
 import dev.eternai.app.net.HealthProbe
+import dev.eternai.app.outreach.OutreachWorker
 import dev.eternai.app.sync.LocalContext
 import dev.eternai.app.sync.OutboxSync
 import dev.eternai.app.sync.PendingDeletes
@@ -101,6 +102,7 @@ class EternApplication : Application() {
     /** Called on a successful pair and on cold start when already paired. */
     fun startServices() {
         gateway.invalidate()
+        OutreachWorker.schedule(this)
         appScope.launch { syncNow() }
         probe.start(appScope, prefs)
         if (periodicSyncJob?.isActive != true) {
@@ -159,6 +161,8 @@ class EternApplication : Application() {
      */
     suspend fun beginTurn() {
         syncMutex.withLock { turnInProgress = true }
+        // User-initiated turn: resets the proactive-outreach idle timer.
+        prefs.lastUserActivityMs = System.currentTimeMillis()
         StreamingService.start(this)
     }
 
