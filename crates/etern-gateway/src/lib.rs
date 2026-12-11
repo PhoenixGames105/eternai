@@ -1124,7 +1124,7 @@ mod tests {
         // about tools it cannot honour.
         assert_eq!(
             names,
-            vec!["read_file", "write_file", "list_dir", "remember", "grep"]
+            vec!["read_file", "write_file", "list_dir", "remember", "recall", "grep"]
         );
     }
 

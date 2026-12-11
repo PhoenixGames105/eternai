@@ -44,5 +44,5 @@ pub use tools::{
     ImageGenerator, ImageRequest, MemoryStore, PageFetchOutcome, PageFetcher, Sandbox,
     SandboxViolation, ToolError, ToolErrorKind, ToolResult, ToolRuntime, ToolSpec,
     UnavailableFetcher, UnavailableImageGenerator, UnavailableSearcher, WebSearchOutcome,
-    WebSearcher, WebResult,
+    WebSearcher, WebResult, MemoryFact, MEMORY_FACT_CATEGORIES, parse_memory_line,
 };

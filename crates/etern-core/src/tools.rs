@@ -36,6 +36,7 @@ pub mod tool {
     pub const LIST_DIR: &str = "list_dir";
     pub const WEB_SEARCH: &str = "web_search";
     pub const REMEMBER: &str = "remember";
+    pub const RECALL: &str = "recall";
     pub const GREP: &str = "grep";
     pub const FETCH_PAGE: &str = "fetch_page";
     pub const GENERATE_IMAGE: &str = "generate_image";
@@ -284,13 +285,35 @@ pub fn desktop_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: tool::REMEMBER,
-            description: "Append a durable fact to MEMORY.md. Append-only; cannot delete or rewrite existing memory.",
+            description: "Append a durable fact to MEMORY.md. Append-only; cannot delete or \
+                          rewrite existing memory. Use `recall` to query memory later.",
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "fact": {"type": "string", "description": "A single durable fact to remember."}
+                    "fact": {"type": "string", "description": "A single durable fact to remember."},
+                    "category": {"type": "string", "enum": MEMORY_FACT_CATEGORIES, "description": "What kind of fact this is. Pick the closest match."},
+                    "tags": {"type": "array", "items": {"type": "string", "minLength": 1}, "description": "Lowercase keywords, e.g. \"family\", \"work\". Used by `recall` for targeted queries; keep to 1-4."}
                 },
                 "required": ["fact"]
+            }),
+        },
+        ToolSpec {
+            name: tool::RECALL,
+            description: "Query MEMORY.md instead of reading the whole file: by category, by tag, \
+                          by keyword, or facts saved within a recent window. Returns full lines \
+                          (with date and provenance), oldest first, keeping at most `limit` of \
+                          the newest. Omit all filters to list the newest facts.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string", "enum": MEMORY_FACT_CATEGORIES, "description": "Only facts saved with this category."},
+                    "tag": {"type": "string", "description": "Only facts carrying this tag (case-insensitive)."},
+                    "pattern": {"type": "string", "minLength": 1, "description": "Case-insensitive keyword the fact must contain."},
+                    "recent": {"type": "boolean", "description": "Only facts saved within the last `recency_days` days."},
+                    "recency_days": {"type": "integer", "minimum": 1, "maximum": 3650, "description": "Window for `recent` (default 7)."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Max facts to return (default 25)."}
+                },
+                "required": []
             }),
         },
         ToolSpec {
@@ -369,7 +392,7 @@ pub fn edge_tools() -> Vec<ToolSpec> {
 pub fn is_edge_tool(name: &str) -> bool {
     matches!(
         name,
-        tool::READ_FILE | tool::WRITE_FILE | tool::REMEMBER | tool::GREP | tool::LIST_DIR
+        tool::READ_FILE | tool::WRITE_FILE | tool::REMEMBER | tool::RECALL | tool::GREP | tool::LIST_DIR
     )
 }
 
@@ -720,9 +743,149 @@ impl ImageGenerator for UnavailableImageGenerator {
 // MEMORY.md (the `remember` target)
 // ---------------------------------------------------------------------------
 
+/// Valid categories for structured facts, used by `remember` and `recall` and
+/// in their schemas.
+pub const MEMORY_FACT_CATEGORIES: [&str; 6] = [
+    "user_preference",
+    "user_fact",
+    "relationship",
+    "project",
+    "event",
+    "pattern",
+];
+
+/// One parsed MEMORY.md line: stamp, provenance, optional `cat:`/`tag:`/`tags:`
+/// metadata, and the fact text itself. Lines that predate the structured
+/// format parse as plain facts; a malformed stamp fails gracefully into an
+/// empty [`MemoryFact::fact`] so recall degrades instead of crashing.
+#[derive(Debug, Clone)]
+pub struct MemoryFact {
+    pub line: String,
+    pub category: Option<String>,
+    pub tags: Vec<String>,
+    pub fact: String,
+    pub saved_ms: Option<i64>,
+    pub model: Option<String>,
+    pub turn: Option<String>,
+}
+
+/// Parses one stamped MEMORY.md line.
+///
+/// Expected shapes are
+/// `- [YYYY-MM-DD HH:MM:SS] (model turn=id) fact` or
+/// `- [YYYY-MM-DD HH:MM:SS] (model turn=id cat:x tag:y tags:a,b) fact`.
+pub fn parse_memory_line(line: &str) -> Option<MemoryFact> {
+    use chrono::{Local, TimeZone};
+    let rest = line.strip_prefix("- [")?;
+    let stamp_end = rest.find("] ")?;
+    let stamp = &rest[..stamp_end];
+    let saved_ms = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .and_then(|dt| Local.from_local_datetime(&dt).single().map(|v| v.timestamp_millis()));
+    let mut after = &rest[stamp_end + 2..];
+
+    let mut category = None;
+    let mut tags = Vec::new();
+    let mut model = None;
+    let mut turn = None;
+
+    if let Some(inner) = strip_parens(after) {
+        let parts: Vec<&str> = inner.split_whitespace().collect();
+        let mut rest = parts.as_slice();
+        if let Some(first) = rest.first() {
+            if !is_meta_field(first) {
+                model = Some((*first).to_string());
+                rest = &rest[1..];
+            }
+        }
+        for part in rest {
+            if let Some(v) = part.strip_prefix("turn=") {
+                turn = Some(v.to_string());
+            } else if let Some(v) = part.strip_prefix("cat:") {
+                category = Some(v.to_lowercase());
+            } else if *part == "tag:" || *part == "tags:" {
+                // Malformed (empty value); skip.
+            } else if let Some(v) = part.strip_prefix("tag:") {
+                tags.push(normalise_tag(v));
+            } else if let Some(v) = part.strip_prefix("tags:") {
+                tags.extend(v.split(',').map(|t| normalise_tag(t)).filter(|t| !t.is_empty()));
+            }
+        }
+        after = &after[inner.len() + 2..]; // past ")" and the space after it
+    }
+
+    let fact = after.trim().to_string();
+    if fact.is_empty() {
+        return None;
+    }
+    Some(MemoryFact {
+        line: line.to_string(),
+        category,
+        tags,
+        fact,
+        saved_ms,
+        model,
+        turn,
+    })
+}
+
+/// If `s` begins with `(...)`, returns the inner text. Requires a real
+/// closing paren; returns `None` otherwise.
+fn strip_parens(s: &str) -> Option<&str> {
+    let inner = s.strip_prefix('(')?;
+    let end = inner.find(')')?;
+    if let Some(after_close) = inner[end + 1..].chars().next() {
+        if !after_close.is_whitespace() {
+            return None;
+        }
+    }
+    Some(&inner[..end])
+}
+
+/// True when a parenthesised group starts with `cat:`, `tags:`, `tag:`, or `turn=`.
+fn is_meta_field(s: &str) -> bool {
+    s.starts_with("cat:") || s.starts_with("tag:") || s.starts_with("tags:") || s.starts_with("turn=")
+}
+
+/// Sanitises one tag: lowercase, whitespace collapsed to dashes, and
+/// punctuation/commas replaced with dashes so it can never break the
+/// whitespace-delimited tag list.
+fn normalise_tag(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = true;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.extend(ch.to_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+impl MemoryFact {
+    /// The structured line a `remember` call produces. All metadata lives
+    /// inside the one parenthesised group so [`parse_memory_line`] finds it.
+    fn structured_line(&self, stamp: &str, model: &str, turn_id: &str) -> String {
+        let mut meta = vec![model.to_string(), format!("turn={turn_id}")];
+        if let Some(cat) = &self.category {
+            meta.push(format!("cat:{cat}"));
+        }
+        if !self.tags.is_empty() {
+            meta.push(format!("tags:{}", self.tags.join(",")));
+        }
+        format!("- [{stamp}] ({}) {}\n", meta.join(" "), self.fact)
+    }
+}
+
 /// Append-only durable memory. `remember` can add a stamped line but never
 /// delete or rewrite; the file may grow without bound — models read it via
-/// `read_file` line ranges or `grep` rather than loading all of it into
+/// `recall` or `read_file` line ranges rather than loading all of it into
 /// context. The consolidation primitive ([`MemoryStore::consolidate`]) is what
 /// rewrites, and it always keeps a dated `.bak` first.
 #[derive(Debug, Clone)]
@@ -808,16 +971,16 @@ impl MemoryStore {
     /// bound.
     pub fn append(
         &self,
-        fact: &str,
+        fact: &MemoryFact,
         model: &str,
         turn_id: &str,
         now_ms: i64,
     ) -> CoreResult<AppendOutcome> {
-        let fact = fact.trim();
-        if fact.is_empty() {
+        if fact.fact.trim().is_empty() {
             return Ok(AppendOutcome::Empty);
         }
-        let line = format!("- [{}] ({model} turn={turn_id}) {fact}\n", format_stamp(now_ms));
+        let stamp = format_stamp(now_ms);
+        let line = fact.structured_line(&stamp, model, turn_id);
         let current = self.read()?;
         let prospective = CharDivFour.count(&(current.clone() + &line));
         use std::io::Write;
@@ -980,6 +1143,7 @@ impl ToolRuntime {
             tool::LIST_DIR => self.list_dir(args),
             tool::WEB_SEARCH => self.web_search(args),
             tool::REMEMBER => self.remember(args, model, turn_id, now_ms),
+            tool::RECALL => self.recall(args, now_ms),
             tool::GREP => self.grep(args),
             tool::FETCH_PAGE => self.fetch_page(args),
             tool::GENERATE_IMAGE => self.generate_image(args, now_ms),
@@ -1312,7 +1476,34 @@ impl ToolRuntime {
         now_ms: i64,
     ) -> Result<ToolResult, ToolError> {
         let fact = arg_str(args, "fact");
-        match self.memory.append(fact, model, turn_id, now_ms) {
+        let category = arg_str(args, "category").trim().to_string();
+        if !category.is_empty() && !MEMORY_FACT_CATEGORIES.contains(&category.as_str()) {
+            return Err(ToolError::validation(format!(
+                "category must be one of: {}",
+                MEMORY_FACT_CATEGORIES.join(", ")
+            )));
+        }
+        let mut tags: Vec<String> = Vec::new();
+        if let Some(items) = args.get("tags").and_then(Value::as_array) {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    let t = normalise_tag(s);
+                    if !t.is_empty() {
+                        tags.push(t);
+                    }
+                }
+            }
+        }
+        let entry = MemoryFact {
+            line: String::new(),
+            category: if category.is_empty() { None } else { Some(category) },
+            tags,
+            fact: fact.to_string(),
+            saved_ms: None,
+            model: None,
+            turn: None,
+        };
+        match self.memory.append(&entry, model, turn_id, now_ms) {
             Ok(AppendOutcome::Appended { line, tokens }) => Ok(ToolResult::new(json!({
                 "status": "remembered",
                 "line": line,
@@ -1321,6 +1512,80 @@ impl ToolRuntime {
             Ok(AppendOutcome::Empty) => Err(ToolError::validation("fact is empty")),
             Err(e) => Err(ToolError::execution(e.to_string())),
         }
+    }
+
+    fn recall(&self, args: &Value, now_ms: i64) -> Result<ToolResult, ToolError> {
+        let category = arg_str(args, "category").trim().to_string();
+        if !category.is_empty() && !MEMORY_FACT_CATEGORIES.contains(&category.as_str()) {
+            return Err(ToolError::validation(format!(
+                "category must be one of: {}",
+                MEMORY_FACT_CATEGORIES.join(", ")
+            )));
+        }
+        let tag = arg_str(args, "tag").trim().to_lowercase();
+        let pattern = arg_str(args, "pattern").trim().to_lowercase();
+        let recent = args.get("recent").and_then(Value::as_bool).unwrap_or(false);
+        let recency_days = args
+            .get("recency_days")
+            .and_then(Value::as_u64)
+            .filter(|d| *d > 0)
+            .unwrap_or(7)
+            .min(3650);
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .filter(|l| *l > 0)
+            .unwrap_or(25)
+            .min(100) as usize;
+
+        let text = self.memory.read().map_err(|e| ToolError::execution(e.to_string()))?;
+        let cutoff_ms = if recent {
+            Some(now_ms.saturating_sub((recency_days as i64) * 86_400_000))
+        } else {
+            None
+        };
+
+        // File order is chronological, so filtered lines come back newest-last.
+        let mut matched: Vec<Value> = Vec::new();
+        for line in text.lines() {
+            let line = line.trim_end();
+            if line.is_empty() {
+                continue;
+            }
+            let parsed = match parse_memory_line(line) {
+                Some(f) => f,
+                None => continue,
+            };
+            if !category.is_empty() && parsed.category.as_deref() != Some(category.as_str()) {
+                continue;
+            }
+            if !tag.is_empty() && !parsed.tags.iter().any(|t| t == &tag) {
+                continue;
+            }
+            if !pattern.is_empty() && !parsed.fact.to_lowercase().contains(&pattern) {
+                continue;
+            }
+            if let Some(cutoff) = cutoff_ms {
+                match parsed.saved_ms {
+                    Some(ts) if ts >= cutoff => {}
+                    _ => continue,
+                }
+            }
+            matched.push(json!({ "line": parsed.line.clone(), "fact": parsed.fact.clone() }));
+        }
+
+        let total_matched = matched.len();
+        // Keep the newest `limit` entries, still oldest-first.
+        let start = total_matched.saturating_sub(limit);
+        let returned: Vec<Value> = matched[start..].to_vec();
+
+        Ok(ToolResult::new(json!({
+            "status": "ok",
+            "count": returned.len(),
+            "total_matched": total_matched,
+            "truncated": total_matched > returned.len(),
+            "facts": returned
+        })))
     }
 }
 
@@ -1591,7 +1856,7 @@ mod tests {
     #[test]
     fn desktop_has_all_tools_edge_is_reduced() {
         let desktop: Vec<_> = desktop_tools().into_iter().map(|s| s.name).collect();
-        assert_eq!(desktop.len(), 8);
+        assert_eq!(desktop.len(), 9);
         assert!(desktop.contains(&tool::WEB_SEARCH));
         assert!(desktop.contains(&tool::LIST_DIR));
         assert!(desktop.contains(&tool::GREP));
@@ -1601,7 +1866,14 @@ mod tests {
         let edge: Vec<_> = edge_tools().into_iter().map(|s| s.name).collect();
         assert_eq!(
             edge,
-            vec![tool::READ_FILE, tool::WRITE_FILE, tool::LIST_DIR, tool::REMEMBER, tool::GREP]
+            vec![
+                tool::READ_FILE,
+                tool::WRITE_FILE,
+                tool::LIST_DIR,
+                tool::REMEMBER,
+                tool::RECALL,
+                tool::GREP,
+            ]
         );
         assert!(!edge.contains(&tool::WEB_SEARCH));
         assert!(!edge.contains(&tool::FETCH_PAGE));
@@ -1616,7 +1888,7 @@ mod tests {
         let rt = runtime(tmp.path(), DeviceProfile::Desktop);
         let defs = rt.tool_definitions();
         let arr = defs.as_array().unwrap();
-        assert_eq!(arr.len(), 8);
+        assert_eq!(arr.len(), 9);
         for entry in arr {
             assert_eq!(entry["type"], "function");
             assert!(entry["function"]["name"].is_string());
@@ -1633,7 +1905,7 @@ mod tests {
             .disable_tool(tool::GENERATE_IMAGE);
         let names: Vec<_> = rt.specs().iter().map(|s| s.name).collect();
         assert!(!names.contains(&tool::GENERATE_IMAGE));
-        assert_eq!(rt.specs().len(), 7);
+        assert_eq!(rt.specs().len(), 8);
         let err = rt
             .validate_call(tool::GENERATE_IMAGE, &json!({"prompt": "a cat"}))
             .unwrap_err();
@@ -1641,7 +1913,7 @@ mod tests {
         assert!(err.retryable, "the model should get its one automatic retry");
         // The edge projection follows the runtime, not the static list.
         let edge = rt.definitions_for_profile(DeviceProfile::Edge);
-        assert_eq!(edge.as_array().unwrap().len(), 5);
+        assert_eq!(edge.as_array().unwrap().len(), 6);
     }
 
     #[test]
@@ -1967,6 +2239,141 @@ mod tests {
     }
 
     #[test]
+    fn remember_stores_category_and_tags_structured() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = runtime(tmp.path(), DeviceProfile::Desktop);
+        let now = 1_700_000_000_000i64;
+        rt.execute(
+            tool::REMEMBER,
+            &json!({"fact": "sister moved to Austin", "category": "relationship", "tags": ["Family", "home town"]}),
+            "m",
+            "t1",
+            now,
+        )
+        .unwrap();
+
+        let line = std::fs::read_to_string(rt.memory.path()).unwrap();
+        assert!(line.contains("cat:relationship"), "line: {line}");
+        assert!(line.contains("tags:family,home-town"), "line: {line}");
+
+        let parsed = parse_memory_line(line.trim_end()).unwrap();
+        assert_eq!(parsed.category.as_deref(), Some("relationship"));
+        assert_eq!(parsed.tags, vec!["family".to_string(), "home-town".to_string()]);
+        assert_eq!(parsed.fact, "sister moved to Austin");
+        assert!(parsed.saved_ms.is_some());
+    }
+
+    #[test]
+    fn remember_rejects_unknown_category() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = runtime(tmp.path(), DeviceProfile::Desktop);
+        let err = rt
+            .execute(
+                tool::REMEMBER,
+                &json!({"fact": "x", "category": "not_a_category"}),
+                "m",
+                "t",
+                0,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ToolErrorKind::Validation);
+    }
+
+    #[test]
+    fn parse_memory_line_handles_legacy_and_malformed_lines() {
+        // Old format without category metadata.
+        let legacy = parse_memory_line("- [2026-12-01 10:00:00] (edge turn=abc) plain fact");
+        assert!(legacy.is_some());
+        let f = legacy.unwrap();
+        assert_eq!(f.fact, "plain fact");
+        assert_eq!(f.model.as_deref(), Some("edge"));
+        assert_eq!(f.turn.as_deref(), Some("abc"));
+        assert!(f.saved_ms.is_some());
+        assert!(f.category.is_none());
+
+        // Not a stamped line at all.
+        assert!(parse_memory_line("just some text").is_none());
+        // Stamped but empty fact.
+        assert!(parse_memory_line("- [2026-12-01 10:00:00] (m turn=t)").is_none());
+    }
+
+    #[test]
+    fn recall_filters_by_category_tag_pattern_and_recency() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = runtime(tmp.path(), DeviceProfile::Desktop);
+        let now = 1_700_000_000_000i64;
+        let ages_days = [5i64, 3, 0];
+        for (i, (fact, cat, tags)) in [
+            ("sister lives in Austin", "relationship", json!(["family"])),
+            ("prefers concise answers", "user_preference", json!(["style"])),
+            ("sister called about dad", "relationship", json!(["family", "phone"])),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rt.execute(
+                tool::REMEMBER,
+                &json!({"fact": fact, "category": cat, "tags": tags}),
+                "m",
+                "t",
+                now - ages_days[i] * 86_400_000,
+            )
+            .unwrap();
+        }
+
+        let out = rt.execute(tool::RECALL, &json!({"category": "relationship"}), "m", "t", now).unwrap();
+        assert_eq!(out.content["count"], 2);
+
+        let out = rt.execute(tool::RECALL, &json!({"tag": "phone"}), "m", "t", now).unwrap();
+        assert_eq!(out.content["count"], 1);
+        assert!(out.content["facts"][0]["fact"].as_str().unwrap().contains("sister called"));
+
+        let out = rt.execute(tool::RECALL, &json!({"pattern": "SISTER"}), "m", "t", now).unwrap();
+        assert_eq!(out.content["count"], 2);
+
+        // Recent window: 1 day back keeps only today's fact.
+        let out = rt
+            .execute(tool::RECALL, &json!({"recent": true, "recency_days": 1}), "m", "t", now)
+            .unwrap();
+        assert_eq!(out.content["count"], 1);
+        assert!(out.content["facts"][0]["fact"].as_str().unwrap().contains("sister called"));
+
+        // 4 days back keeps the 3-day and 0-day facts, drops the 5-day one.
+        let out = rt
+            .execute(tool::RECALL, &json!({"recent": true, "recency_days": 4}), "m", "t", now)
+            .unwrap();
+        assert_eq!(out.content["count"], 2);
+        let facts: Vec<&str> = out.content["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["fact"].as_str().unwrap())
+            .collect();
+        assert!(facts.iter().any(|f| f.contains("concise")));
+        assert!(!facts.iter().any(|f| f.contains("lives in Austin")));
+
+        // 10 days back keeps everything.
+        let out = rt
+            .execute(tool::RECALL, &json!({"recent": true, "recency_days": 10}), "m", "t", now)
+            .unwrap();
+        assert_eq!(out.content["count"], 3);
+
+        // No filters: newest `limit` wins.
+        let out = rt.execute(tool::RECALL, &json!({"limit": 2}), "m", "t", now).unwrap();
+        assert_eq!(out.content["total_matched"], 3);
+        assert_eq!(out.content["count"], 2);
+        assert_eq!(out.content["truncated"], true);
+    }
+
+    #[test]
+    fn recall_is_available_on_edge() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = runtime(tmp.path(), DeviceProfile::Edge);
+        let out = rt.execute(tool::RECALL, &json!({}), "m", "t", 0).unwrap();
+        assert_eq!(out.content["status"], "ok");
+    }
+
+    #[test]
     fn remember_empty_fact_is_validation_error() {
         let tmp = tempfile::TempDir::new().unwrap();
         let rt = runtime(tmp.path(), DeviceProfile::Desktop);
@@ -1979,9 +2386,16 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = MemoryStore::new(tmp.path()).unwrap();
         for i in 0..50 {
-            let out = store
-                .append(&format!("fact number {i} that keeps going and going"), "m", "t", 0)
-                .unwrap();
+            let fact = MemoryFact {
+                line: String::new(),
+                category: None,
+                tags: Vec::new(),
+                fact: format!("fact number {i} that keeps going and going"),
+                saved_ms: None,
+                model: None,
+                turn: None,
+            };
+            let out = store.append(&fact, "m", "t", 0).unwrap();
             assert!(matches!(out, AppendOutcome::Appended { .. }), "got {out:?}");
         }
         assert!(store.read().unwrap().contains("fact number 49"));
@@ -1991,7 +2405,16 @@ mod tests {
     fn consolidate_backs_up_then_rewrites() {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = MemoryStore::new(tmp.path()).unwrap();
-        store.append("old fact", "m", "t1", 0).unwrap();
+        let old = MemoryFact {
+            line: String::new(),
+            category: None,
+            tags: Vec::new(),
+            fact: "old fact".into(),
+            saved_ms: None,
+            model: None,
+            turn: None,
+        };
+        store.append(&old, "m", "t1", 0).unwrap();
         let bak = store.consolidate("consolidated memory\n", 1_700_000_000_000).unwrap();
         assert!(bak.exists(), "backup should exist at {}", bak.display());
         assert_eq!(store.read().unwrap(), "consolidated memory\n");
