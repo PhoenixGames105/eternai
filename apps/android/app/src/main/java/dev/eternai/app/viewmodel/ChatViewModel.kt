@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import dev.eternai.app.EternApplication
 import dev.eternai.app.data.EdgeBackend
 import dev.eternai.app.data.ImageGenerationSettings
+import dev.eternai.app.data.Prefs
 import dev.eternai.app.data.RemoteThinking
 import dev.eternai.app.engine.Engine
 import dev.eternai.app.engine.Finish
@@ -24,6 +25,7 @@ import dev.eternai.app.engine.Reply
 import dev.eternai.app.engine.ServerEdgeEngine
 import dev.eternai.app.engine.ToolLoop
 import dev.eternai.app.net.HealthProbe
+import dev.eternai.app.outreach.OutreachWorker
 import dev.eternai.app.pair.PairingClient
 import dev.eternai.app.sync.OutboxSync
 import dev.eternai.app.sync.ConversationTurn
@@ -107,6 +109,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             personality = prefs.personality,
             personalitySyncStatus = null,
             edgeMaxTokens = prefs.edgeMaxTokens,
+            outreachIdleHours = prefs.outreachIdleHours,
+            outreachMinGapHours = prefs.outreachMinGapHours,
+            outreachQuietStartHour = prefs.outreachQuietStartHour,
+            outreachQuietEndHour = prefs.outreachQuietEndHour,
             edgeThinking = prefs.edgeThinking,
             remoteThinking = prefs.remoteThinking,
             remoteReasoningEffort = prefs.remoteReasoningEffort,
@@ -219,6 +225,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val personalitySyncStatus: String? = null,
         /** Requested edge reply cap; the active context window may lower it. */
         val edgeMaxTokens: Int = 1024,
+        /** Hours of inactivity before a proactive check-in may fire; 0 = any time. */
+        val outreachIdleHours: Int = Prefs.DEFAULT_OUTREACH_IDLE_HOURS,
+        /** Minimum gap between greetings; the actual wait is randomized up to twice it. */
+        val outreachMinGapHours: Int = Prefs.DEFAULT_OUTREACH_MIN_GAP_HOURS,
+        /** Device-local hour greetings are suppressed from. */
+        val outreachQuietStartHour: Int = Prefs.DEFAULT_QUIET_START_HOUR,
+        /** Device-local hour greetings resume. */
+        val outreachQuietEndHour: Int = Prefs.DEFAULT_QUIET_END_HOUR,
         /** False when the device ships no recogniser; a dead mic button is worse than none. */
         val voiceAvailable: Boolean = true,
         val importing: ImportProgress? = null,
@@ -1046,6 +1060,33 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Hours of inactivity a greeting needs; 0 removes the idle gate. */
+    fun setOutreachIdleHours(hours: Int) {
+        val value = hours.coerceIn(0, Prefs.MAX_OUTREACH_IDLE_HOURS)
+        prefs.outreachIdleHours = value
+        _ui.update { it.copy(outreachIdleHours = value) }
+    }
+
+    /** Re-arms the greeting timer so a new cadence takes effect immediately. */
+    fun setOutreachMinGapHours(hours: Int) {
+        val value = hours.coerceIn(1, Prefs.MAX_OUTREACH_GAP_HOURS)
+        prefs.outreachMinGapHours = value
+        prefs.outreachDeadlineMs = OutreachWorker.rollDeadline(System.currentTimeMillis(), value)
+        _ui.update { it.copy(outreachMinGapHours = value) }
+    }
+
+    fun setOutreachQuietStartHour(hour: Int) {
+        val value = hour.coerceIn(0, 23)
+        prefs.outreachQuietStartHour = value
+        _ui.update { it.copy(outreachQuietStartHour = value) }
+    }
+
+    fun setOutreachQuietEndHour(hour: Int) {
+        val value = hour.coerceIn(0, 23)
+        prefs.outreachQuietEndHour = value
+        _ui.update { it.copy(outreachQuietEndHour = value) }
+    }
+
     /**
      * Flips between the embedded llama.cpp server and the legacy JNI engine.
      *
@@ -1583,7 +1624,9 @@ internal fun projectBubbles(turns: List<ConversationTurn>): List<ChatViewModel.B
 
         turn.messages.forEachIndexed { index, message ->
             when (message.role) {
-                "user" -> add(ChatViewModel.Bubble("${turn.turnId}:$index", "user", message.content))
+                "user" -> if (message.content.isNotBlank()) {
+                    add(ChatViewModel.Bubble("${turn.turnId}:$index", "user", message.content))
+                }
                 "assistant" -> if (message.content.isNotBlank()) {
                     add(ChatViewModel.Bubble("${turn.turnId}:$index", "assistant", message.content))
                 }

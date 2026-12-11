@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.DropdownMenu
@@ -763,6 +764,10 @@ private enum class SettingsSection(val title: String, val summary: String) {
         "Personality",
         "Shared style preference for both models",
     ),
+    CheckIns(
+        "Proactive check-ins",
+        "How often the companion reaches out when you are away",
+    ),
     Memory(
         "Memory",
         "Read and edit the companion's MEMORY.md",
@@ -822,6 +827,7 @@ private fun ModelSheet(vm: ChatViewModel) {
                     SettingsSection.ImageGenerator -> ImageGeneratorSection(vm, ui)
                     SettingsSection.Engine -> EngineSection(vm, ui)
                     SettingsSection.Personality -> PersonalitySection(vm, ui)
+                    SettingsSection.CheckIns -> CheckInsSection(vm, ui)
                     SettingsSection.Memory -> MemorySection(vm, ui)
                     SettingsSection.Data -> DataSection(vm)
                     SettingsSection.Journal -> {}
@@ -844,6 +850,7 @@ private fun SettingsMenuRow(section: SettingsSection, onClick: () -> Unit) {
                 SettingsSection.ImageGenerator -> Icons.Filled.Image
                 SettingsSection.Engine -> Icons.Filled.AutoAwesome
                 SettingsSection.Personality -> Icons.Filled.Psychology
+                SettingsSection.CheckIns -> Icons.Filled.Notifications
                 SettingsSection.Memory -> Icons.Filled.MenuBook
                 SettingsSection.Journal -> Icons.Filled.Book
                 SettingsSection.Data -> Icons.Filled.Settings
@@ -1266,6 +1273,108 @@ private fun PersonalitySection(vm: ChatViewModel, ui: ChatViewModel.UiState) {
             Text(status, style = MaterialTheme.typography.bodySmall)
         }
     }
+}
+
+/** Cadence for proactive check-ins; the worker re-reads these every wake. */
+@Composable
+private fun CheckInsSection(vm: ChatViewModel, ui: ChatViewModel.UiState) {
+     var idleHours by remember(ui.outreachIdleHours) {
+         mutableStateOf(ui.outreachIdleHours.toFloat())
+     }
+     var minGapHours by remember(ui.outreachMinGapHours) {
+         mutableStateOf(ui.outreachMinGapHours.toFloat())
+     }
+     var quietStart by remember(ui.outreachQuietStartHour) {
+         mutableStateOf(ui.outreachQuietStartHour.toFloat())
+     }
+     var quietEnd by remember(ui.outreachQuietEndHour) {
+         mutableStateOf(ui.outreachQuietEndHour.toFloat())
+     }
+     Column {
+         Text(
+             "The companion reaches out with a short greeting when you have not " +
+                 "talked for a while and the desktop is reachable. Waits are " +
+                 "device-local hours.",
+             style = MaterialTheme.typography.bodySmall,
+             color = MaterialTheme.colorScheme.onSurfaceVariant,
+         )
+         Spacer(Modifier.height(12.dp))
+
+         Text(
+             if (idleHours.toInt() <= 0) {
+                 "Idle before reaching out: any time"
+             } else {
+                 "Idle before reaching out: ${idleHours.toInt()}h"
+             },
+             style = MaterialTheme.typography.bodyMedium,
+         )
+         Slider(
+             value = idleHours,
+             onValueChange = { idleHours = it },
+             onValueChangeFinished = { vm.setOutreachIdleHours(idleHours.toInt()) },
+             valueRange = 0f..24f,
+             steps = 23,
+             modifier = Modifier.fillMaxWidth(),
+         )
+
+         Text(
+             "Gap between greetings: at least ${minGapHours.toInt()}h",
+             style = MaterialTheme.typography.bodyMedium,
+         )
+         Slider(
+             value = minGapHours,
+             onValueChange = { minGapHours = it },
+             onValueChangeFinished = { vm.setOutreachMinGapHours(minGapHours.toInt()) },
+             valueRange = 1f..12f,
+             steps = 10,
+             modifier = Modifier.fillMaxWidth(),
+         )
+         Text(
+             "Each wait is randomized between the minimum gap and twice it, so " +
+                 "greetings do not fall on a predictable clock.",
+             style = MaterialTheme.typography.bodySmall,
+             color = MaterialTheme.colorScheme.onSurfaceVariant,
+         )
+
+         Spacer(Modifier.height(8.dp))
+         Text("Quiet hours: ignore anything between", style = MaterialTheme.typography.bodyMedium)
+         Text(
+             "${"%02d".format(quietStart.toInt())}:00 to ${"%02d".format(quietEnd.toInt())}:00",
+             style = MaterialTheme.typography.bodyLarge,
+         )
+         Slider(
+             value = quietStart,
+             onValueChange = { quietStart = it },
+             onValueChangeFinished = { vm.setOutreachQuietStartHour(quietStart.toInt()) },
+             valueRange = 0f..23f,
+             steps = 22,
+             modifier = Modifier.fillMaxWidth(),
+         )
+         Slider(
+             value = quietEnd,
+             onValueChange = { quietEnd = it },
+             onValueChangeFinished = { vm.setOutreachQuietEndHour(quietEnd.toInt()) },
+             valueRange = 0f..23f,
+             steps = 22,
+             modifier = Modifier.fillMaxWidth(),
+         )
+         Text(
+             if (quietStart.toInt() == quietEnd.toInt()) {
+                 "Start and end match, so check-ins are never quiet-blocked."
+             } else {
+                 "Quiet hours may cross midnight; the end hour is when greetings resume."
+             },
+             style = MaterialTheme.typography.bodySmall,
+             color = MaterialTheme.colorScheme.onSurfaceVariant,
+         )
+         Spacer(Modifier.height(8.dp))
+         Text(
+             "Reachability is checked, not guessed: an unreachable desktop re-arms " +
+                 "the timer silently and the edge model stays unloaded.",
+             style = MaterialTheme.typography.bodySmall,
+             color = MaterialTheme.colorScheme.onSurfaceVariant,
+         )
+     }
 }
 
 @Composable

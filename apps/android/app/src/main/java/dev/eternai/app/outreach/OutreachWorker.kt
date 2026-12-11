@@ -41,18 +41,19 @@ import java.util.concurrent.TimeUnit
  *
  * WorkManager only guarantees a periodic floor of ~15 minutes and reschedules
  * around Doze, so the work runs every [WAKE_INTERVAL_MINUTES] and a persisted
- * random deadline decides when a greeting is actually due â€” together that is the
- * 2-4 hour cadence. Every gate is checked cheapest-first; a failure at any gate
- * (including an unreachable gateway) silently re-arms the deadline and the phone
- * model is never loaded. The greeting exchange is never written to the context
- * or the outbox: unless the user replies, it simply does not happen.
+ * random deadline decides when a greeting is actually due — together that is the
+ * configured gap cadence (2-4 hours by default). Every gate is checked
+ * cheapest-first; a failure at any gate (including an unreachable gateway)
+ * silently re-arms the deadline and the phone model is never loaded. The
+ * greeting is recorded as a normal assistant turn so opening the notification
+ * lands in the chat, ready to reply to.
  */
 class OutreachWorker(
     appContext: Context,
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
 
-    private val prefs = Prefs(applicationContext)
+    private val prefs = Prefs(appContext)
     private val device get() = prefs.device
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
@@ -66,12 +67,13 @@ class OutreachWorker(
             }
 
             val lastTalk = prefs.lastUserActivityMs
-            val idleEnough = lastTalk == 0L || now - lastTalk >= IDLE_MS
+            val idleMs = prefs.outreachIdleHours * 60L * 60L * 1000L
+            val idleEnough = idleMs <= 0L || lastTalk == 0L || now - lastTalk >= idleMs
 
             // Due but not allowed (quiet hours or busy): push the deadline out
             // rather than re-firing every 30-minute wake until the window opens.
-            if (isQuietHours(now) || !idleEnough) {
-                prefs.outreachDeadlineMs = rollDeadline(now)
+            if (isQuietHours(now, prefs.outreachQuietStartHour, prefs.outreachQuietEndHour) || !idleEnough) {
+                prefs.outreachDeadlineMs = rollDeadline(now, prefs.outreachMinGapHours)
                 return@withContext Result.success()
             }
 
@@ -83,14 +85,20 @@ class OutreachWorker(
             } catch (e: Exception) {
                 // Any gateway or network failure: silent reset, edge model untouched.
                 Log.i(TAG, "outreach skipped: ${e.message}")
-                prefs.outreachDeadlineMs = rollDeadline(System.currentTimeMillis())
+                prefs.outreachDeadlineMs = rollDeadline(System.currentTimeMillis(), prefs.outreachMinGapHours)
                 return@withContext Result.success()
             }
 
             // A delivered (or empty) greeting still consumes the window: the
             // deadline is per outreach, not per delivery attempt.
-            prefs.outreachDeadlineMs = rollDeadline(System.currentTimeMillis())
-            if (greeting.isNotBlank()) postNotification(greeting)
+            prefs.outreachDeadlineMs = rollDeadline(System.currentTimeMillis(), prefs.outreachMinGapHours)
+            if (greeting.isNotBlank()) {
+                // Record it in the durable context so the chat screen shows the
+                // greeting when opened and the next turn sees it, letting a
+                // reply thread onto the same exchange.
+                recordGreetingTurn(greeting)
+                postNotification(greeting)
+            }
             Result.success()
         } catch (e: Exception) {
             // A crash must not poison the schedule; the next wake re-evaluates.
@@ -98,6 +106,36 @@ class OutreachWorker(
             Result.success()
         }
     }
+
+    /**
+     * Persists the greeting as a normal assistant turn: context + outbox, so the
+     * desktop transcript shows the check-in too. An empty user text is allowed —
+     * the exchange only gets a user side if the person replies.
+     */
+    private suspend fun recordGreetingTurn(text: String) {
+        val device = device ?: return
+        try {
+            val turnId = dev.eternai.core.mintTurnId()
+            val app = eternApp() ?: return
+            val turn = dev.eternai.core.newChatTurn(
+                turnId = turnId,
+                userText = "",
+                assistantText = text,
+                engine = "high_power",
+                model = "outreach",
+                deviceId = device.deviceId,
+                seq = runCatching { app.outbox.nextSeq() }.getOrDefault(0L),
+                ts = System.currentTimeMillis(),
+                toolMessages = emptyList(),
+            )
+            app.appendTurn(dev.eternai.core.syncTurnFromTurn(turn))
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "greeting could not be recorded", e)
+        }
+    }
+
+    /** The Application singleton, for context/outbox access from the worker. */
+    private fun eternApp() = applicationContext as? dev.eternai.app.EternApplication
 
     private suspend fun requestGreeting(gateway: GatewayClient): String {
         val body = JSONObject()
@@ -190,17 +228,6 @@ class OutreachWorker(
         private const val TRANSCRIPT_FILE = "transcript.json"
         private const val WAKE_INTERVAL_MINUTES = 30L
 
-        /** Greetings land 2-4 hours apart once due; the deadline rolls inside this window. */
-        private const val MIN_GAP_MS = 120L * 60 * 1000
-        private const val MAX_GAP_MS = 240L * 60 * 1000
-
-        /** No outreach between 22:00 and 08:00, device-local time. */
-        private const val QUIET_START_HOUR = 22
-        private const val QUIET_END_HOUR = 8
-
-        /** Outreach only after this long without a user-initiated turn. */
-        private const val IDLE_MS = 4L * 60 * 60 * 1000
-
         private const val TAIL_TURNS = 6
         private const val MAX_MEMORY_CHARS = 4000
 
@@ -248,16 +275,24 @@ class OutreachWorker(
         /** True when [now] has passed the scheduled deadline (or none is armed yet). */
         fun isDue(deadlineMs: Long, now: Long): Boolean = deadlineMs == 0L || now >= deadlineMs
 
-        /** True during 22:00-08:00 device-local time. */
-        fun isQuietHours(now: Long): Boolean {
+        /** True between [startHour] and [endHour] device-local time (wraps midnight). */
+        fun isQuietHours(now: Long, startHour: Int, endHour: Int): Boolean {
             val hour = Calendar.getInstance().apply { timeInMillis = now }.get(Calendar.HOUR_OF_DAY)
-            return hour >= QUIET_START_HOUR || hour < QUIET_END_HOUR
+            return if (startHour <= endHour) {
+                hour in startHour until endHour
+            } else {
+                hour >= startHour || hour < endHour
+            }
         }
 
-        /** Next random deadline inside the 2-4 hour window. */
+        /**
+         * Next random deadline: the configured minimum gap plus a random offset
+         * up to another full gap, so greetings land 1x-2x [minGapHours] apart.
+         */
         fun rollDeadline(
             now: Long,
-            randomOffset: Long = kotlin.random.Random.nextLong(MAX_GAP_MS - MIN_GAP_MS),
-        ): Long = now + MIN_GAP_MS + randomOffset
+            minGapHours: Int,
+            randomOffset: Long = kotlin.random.Random.nextLong((minGapHours * 60L * 60L * 1000L)),
+        ): Long = now + minGapHours * 60L * 60L * 1000L + randomOffset
     }
 }

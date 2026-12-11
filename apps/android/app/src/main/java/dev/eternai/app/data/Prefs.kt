@@ -313,6 +313,34 @@ class Prefs(context: Context) {
         get() = sp.getLong(KEY_OUTREACH_DEADLINE, 0L)
         set(value) = sp.edit().putLong(KEY_OUTREACH_DEADLINE, value).apply()
 
+    /** Hours of inactivity before outreach may fire; 0 = any time. */
+    var outreachIdleHours: Int
+        get() = sp.getInt(KEY_OUTREACH_IDLE_HOURS, DEFAULT_OUTREACH_IDLE_HOURS)
+        set(value) = sp.edit()
+            .putInt(KEY_OUTREACH_IDLE_HOURS, value.coerceIn(0, MAX_OUTREACH_IDLE_HOURS))
+            .apply()
+
+    /** Smallest gap between greetings in hours; the worker randomises up to 2x this. */
+    var outreachMinGapHours: Int
+        get() = sp.getInt(KEY_OUTREACH_MIN_GAP_HOURS, DEFAULT_OUTREACH_MIN_GAP_HOURS)
+        set(value) = sp.edit()
+            .putInt(KEY_OUTREACH_MIN_GAP_HOURS, value.coerceIn(1, MAX_OUTREACH_GAP_HOURS))
+            .apply()
+
+    /** When quiet hours begin (device hour, 0-23). */
+    var outreachQuietStartHour: Int
+        get() = sp.getInt(KEY_OUTREACH_QUIET_START, DEFAULT_QUIET_START_HOUR)
+        set(value) = sp.edit()
+            .putInt(KEY_OUTREACH_QUIET_START, value.coerceIn(0, 23))
+            .apply()
+
+    /** When quiet hours end (device hour, 0-23). */
+    var outreachQuietEndHour: Int
+        get() = sp.getInt(KEY_OUTREACH_QUIET_END, DEFAULT_QUIET_END_HOUR)
+        set(value) = sp.edit()
+            .putInt(KEY_OUTREACH_QUIET_END, value.coerceIn(0, 23))
+            .apply()
+
     fun forget() {
         device = null
         host = null
@@ -320,7 +348,7 @@ class Prefs(context: Context) {
         sp.edit().remove(KEY_WINDOW_SEQ).apply()
     }
 
-    private companion object {
+    companion object {
         const val KEY_HOST = "host"
         const val KEY_PORT = "port"
         const val KEY_PIN = "cert_pin"
@@ -350,6 +378,17 @@ class Prefs(context: Context) {
         const val KEY_PERSONALITY_UPDATED_AT = "personality_updated_at"
         const val KEY_LAST_USER_ACTIVITY = "last_user_activity_ms"
         const val KEY_OUTREACH_DEADLINE = "outreach_deadline_ms"
+        const val KEY_OUTREACH_IDLE_HOURS = "outreach_idle_hours"
+        const val KEY_OUTREACH_MIN_GAP_HOURS = "outreach_min_gap_hours"
+        const val KEY_OUTREACH_QUIET_START = "outreach_quiet_start"
+        const val KEY_OUTREACH_QUIET_END = "outreach_quiet_end"
+
+        const val DEFAULT_OUTREACH_IDLE_HOURS = 4
+        const val MAX_OUTREACH_IDLE_HOURS = 24
+        const val DEFAULT_OUTREACH_MIN_GAP_HOURS = 2
+        const val MAX_OUTREACH_GAP_HOURS = 12
+        const val DEFAULT_QUIET_START_HOUR = 22
+        const val DEFAULT_QUIET_END_HOUR = 8
         const val DEFAULT_TLS_PORT = 8443L
         const val MAX_PERSONALITY_CHARS = 2000
 
