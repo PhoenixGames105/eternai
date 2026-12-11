@@ -11,13 +11,16 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import dev.eternai.app.MainActivity
 import dev.eternai.app.R
 import dev.eternai.app.data.Prefs
@@ -58,21 +61,30 @@ class OutreachWorker(
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         try {
-            if (!prefs.paired) return@withContext Result.success()
+            if (!prefs.paired) {
+                Log.i(TAG, "wake: not paired, skipping")
+                return@withContext Result.success()
+            }
+            // A forced run (Settings > Test check-in now) skips the deadline,
+            // quiet hours, and the idle gate; only pairing and reachability apply.
+            val forced = inputData.getBoolean(KEY_FORCED, false)
 
             val now = System.currentTimeMillis()
-            if (!isDue(prefs.outreachDeadlineMs, now)) {
+            if (!forced && !isDue(prefs.outreachDeadlineMs, now)) {
                 // Not time yet: keep the deadline, check again next wake.
+                Log.i(TAG, "wake: not due (deadline ${prefs.outreachDeadlineMs}, now $now)")
                 return@withContext Result.success()
             }
 
             val lastTalk = prefs.lastUserActivityMs
             val idleMs = prefs.outreachIdleHours * 60L * 60L * 1000L
             val idleEnough = idleMs <= 0L || lastTalk == 0L || now - lastTalk >= idleMs
+            val quiet = isQuietHours(now, prefs.outreachQuietStartHour, prefs.outreachQuietEndHour)
 
             // Due but not allowed (quiet hours or busy): push the deadline out
             // rather than re-firing every 30-minute wake until the window opens.
-            if (isQuietHours(now, prefs.outreachQuietStartHour, prefs.outreachQuietEndHour) || !idleEnough) {
+            if (!forced && (quiet || !idleEnough)) {
+                Log.i(TAG, "wake: blocked by gates (quiet=$quiet idleEnough=$idleEnough)")
                 prefs.outreachDeadlineMs = rollDeadline(now, prefs.outreachMinGapHours)
                 return@withContext Result.success()
             }
@@ -85,19 +97,28 @@ class OutreachWorker(
             } catch (e: Exception) {
                 // Any gateway or network failure: silent reset, edge model untouched.
                 Log.i(TAG, "outreach skipped: ${e.message}")
-                prefs.outreachDeadlineMs = rollDeadline(System.currentTimeMillis(), prefs.outreachMinGapHours)
+                if (!forced) {
+                    prefs.outreachDeadlineMs = rollDeadline(System.currentTimeMillis(), prefs.outreachMinGapHours)
+                }
                 return@withContext Result.success()
             }
 
-            // A delivered (or empty) greeting still consumes the window: the
-            // deadline is per outreach, not per delivery attempt.
-            prefs.outreachDeadlineMs = rollDeadline(System.currentTimeMillis(), prefs.outreachMinGapHours)
+            if (!forced) {
+                // A delivered (or empty) greeting still consumes the window: the
+                // deadline is per outreach, not per delivery attempt.
+                prefs.outreachDeadlineMs = rollDeadline(System.currentTimeMillis(), prefs.outreachMinGapHours)
+            }
             if (greeting.isNotBlank()) {
+                // Notify first: recording the turn takes the sync mutex, which
+                // the periodic sync loop can hold while a network call is out;
+                // the user must see the greeting even if that stalls.
+                postNotification(greeting)
                 // Record it in the durable context so the chat screen shows the
                 // greeting when opened and the next turn sees it, letting a
                 // reply thread onto the same exchange.
                 recordGreetingTurn(greeting)
-                postNotification(greeting)
+            } else {
+                Log.i(TAG, "outreach: model returned an empty greeting")
             }
             Result.success()
         } catch (e: Exception) {
@@ -228,6 +249,10 @@ class OutreachWorker(
         private const val TRANSCRIPT_FILE = "transcript.json"
         private const val WAKE_INTERVAL_MINUTES = 30L
 
+        /** Force-run key and work name; a forced wake skips the timer gates. */
+        private const val KEY_FORCED = "forced"
+        private const val FORCED_WORK_NAME = "outreach-forced"
+
         private const val TAIL_TURNS = 6
         private const val MAX_MEMORY_CHARS = 4000
 
@@ -258,6 +283,30 @@ class OutreachWorker(
 
         fun cancel(context: Context) {
             WorkManager.getInstance(context).cancelUniqueWork("outreach")
+        }
+
+        /**
+         * Enqueues a one-off run that skips deadline, quiet hours, and the idle
+         * gate — used by the Settings "Test check-in now" button. Only pairing
+         * and gateway reachability still apply.
+         */
+        fun runNow(context: Context) {
+            // Cancel any in-flight forced run so repeat taps do not stack.
+            WorkManager.getInstance(context).cancelUniqueWork(FORCED_WORK_NAME)
+            val request = OneTimeWorkRequestBuilder<OutreachWorker>()
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.CONNECTED)
+                        .build(),
+                )
+                .setInputData(workDataOf(KEY_FORCED to true))
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                FORCED_WORK_NAME,
+                ExistingWorkPolicy.REPLACE,
+                request,
+            )
+            ensureChannel(context)
         }
 
         fun ensureChannel(context: Context) {

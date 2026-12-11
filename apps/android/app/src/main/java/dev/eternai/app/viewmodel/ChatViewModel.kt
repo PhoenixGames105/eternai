@@ -1081,6 +1081,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(outreachQuietStartHour = value) }
     }
 
+    /** Forces one check-in now, skipping the timer and gate (Settings test button). */
+    fun triggerOutreach() {
+        OutreachWorker.runNow(getApplication())
+        _ui.update { it.copy(notice = "Check-in test queued — the greeting should arrive within a minute if the desktop is reachable.") }
+    }
+
     fun setOutreachQuietEndHour(hour: Int) {
         val value = hour.coerceIn(0, 23)
         prefs.outreachQuietEndHour = value

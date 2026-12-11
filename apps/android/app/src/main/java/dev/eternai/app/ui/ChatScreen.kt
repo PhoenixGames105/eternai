@@ -1374,6 +1374,19 @@ private fun CheckInsSection(vm: ChatViewModel, ui: ChatViewModel.UiState) {
              style = MaterialTheme.typography.bodySmall,
              color = MaterialTheme.colorScheme.onSurfaceVariant,
          )
+         Spacer(Modifier.height(12.dp))
+         OutlinedButton(
+             onClick = { vm.triggerOutreach() },
+             modifier = Modifier.fillMaxWidth(),
+         ) {
+             Text("Test check-in now")
+         }
+         Text(
+             "Skips the timer and quiet hours; requires an open pairing and a " +
+                 "reachable desktop. The greeting still lands in the chat.",
+             style = MaterialTheme.typography.bodySmall,
+             color = MaterialTheme.colorScheme.onSurfaceVariant,
+         )
      }
 }
 
