@@ -3,6 +3,7 @@ package dev.eternai.app
 import android.app.Application
 import android.util.Log
 import dev.eternai.app.data.Prefs
+import dev.eternai.app.engine.GatewayEngine
 import dev.eternai.app.engine.LlamaEdgeEngine
 import dev.eternai.app.engine.ServerEdgeEngine
 import dev.eternai.app.net.GatewayClient
@@ -12,6 +13,7 @@ import dev.eternai.app.sync.LocalContext
 import dev.eternai.app.sync.OutboxSync
 import dev.eternai.app.sync.PendingDeletes
 import dev.eternai.app.sync.TranscriptCache
+import dev.eternai.app.tools.GatewayToolRunner
 import dev.eternai.core.Outbox
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -98,6 +100,18 @@ class EternApplication : Application() {
 
         if (prefs.paired) startServices()
     }
+
+    /**
+     * The chat path's gateway tool runner, shared so outreach greetings run
+     * tools the exact same way a normal turn does.
+     */
+    val gatewayToolRunner: GatewayToolRunner = GatewayToolRunner(this)
+
+    /**
+     * The high-power engine for outreach: greetings reach for tools the same
+     * way a chat turn does, so the loop runs through the same engine too.
+     */
+    internal val outreachEngine: GatewayEngine by lazy { GatewayEngine(this) }
 
     /** Called on a successful pair and on cold start when already paired. */
     fun startServices() {

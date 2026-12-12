@@ -24,10 +24,16 @@ import androidx.work.workDataOf
 import dev.eternai.app.MainActivity
 import dev.eternai.app.R
 import dev.eternai.app.data.Prefs
+import dev.eternai.app.engine.GatewayEngine
 import dev.eternai.app.engine.PersonalityPrompt
+import dev.eternai.app.engine.ToolLoop
 import dev.eternai.app.net.GatewayClient
 import dev.eternai.app.sync.LocalMemoryStore
 import dev.eternai.app.sync.TranscriptCache
+import dev.eternai.app.tools.ToolCall
+import dev.eternai.app.tools.ToolResult
+import dev.eternai.app.tools.ToolRunner
+import dev.eternai.core.MessageDto
 import dev.eternai.core.turnMessages
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -49,7 +55,8 @@ import java.util.concurrent.TimeUnit
  * cheapest-first; a failure at any gate (including an unreachable gateway)
  * silently re-arms the deadline and the phone model is never loaded. The
  * greeting is recorded as a normal assistant turn so opening the notification
- * lands in the chat, ready to reply to.
+ * lands in the chat, ready to reply to. The greeting may use `recall` and
+ * `generate_image` (nothing else); the tool steps persist with the turn.
  */
 class OutreachWorker(
     appContext: Context,
@@ -96,7 +103,7 @@ class OutreachWorker(
             val device = prefs.device ?: return@withContext Result.success()
             val gateway = GatewayClient(prefs)
 
-            val greeting = try {
+            val (greeting, toolSteps) = try {
                 requestGreeting(gateway)
             } catch (e: Exception) {
                 // Any gateway or network failure: silent reset, edge model untouched.
@@ -119,8 +126,9 @@ class OutreachWorker(
                 postNotification(greeting)
                 // Record it in the durable context so the chat screen shows the
                 // greeting when opened and the next turn sees it, letting a
-                // reply thread onto the same exchange.
-                recordGreetingTurn(greeting)
+                // reply thread onto the same exchange. Tool steps ride along so
+                // a generated picture displays like in a normal turn.
+                recordGreetingTurn(greeting, toolSteps)
             } else {
                 Log.i(TAG, "outreach: model returned an empty greeting")
             }
@@ -135,9 +143,11 @@ class OutreachWorker(
     /**
      * Persists the greeting as a normal assistant turn: context + outbox, so the
      * desktop transcript shows the check-in too. An empty user text is allowed —
-     * the exchange only gets a user side if the person replies.
+     * the exchange only gets a user side if the person replies. [toolSteps] are
+     * the tool traffic from the greeting loop (e.g. a generate_image call), so a
+     * picture made during outreach shows in the chat and reaches the desktop.
      */
-    private suspend fun recordGreetingTurn(text: String) {
+    private suspend fun recordGreetingTurn(text: String, toolSteps: List<MessageDto> = emptyList()) {
         val device = device ?: return
         try {
             val turnId = dev.eternai.core.mintTurnId()
@@ -151,7 +161,7 @@ class OutreachWorker(
                 deviceId = device.deviceId,
                 seq = runCatching { app.outbox.nextSeq() }.getOrDefault(0L),
                 ts = System.currentTimeMillis(),
-                toolMessages = emptyList(),
+                toolMessages = toolSteps,
             )
             app.appendTurn(dev.eternai.core.syncTurnFromTurn(turn))
         } catch (e: Exception) {
@@ -162,12 +172,46 @@ class OutreachWorker(
     /** The Application singleton, for context/outbox access from the worker. */
     private fun eternApp() = applicationContext as? dev.eternai.app.EternApplication
 
-    private suspend fun requestGreeting(gateway: GatewayClient): String {
+    /**
+     * Asks the high-power model for the greeting, with only `recall` and
+     * `generate_image` available. The chat path's engine and runner keep the
+     * tool loop and result handling identical to a normal turn; the wrapper
+     * restricts advertisement to the two outreach-safe tools (the gateway
+     * honours execution of any desktop tool regardless, so this is a
+     * prompt-level restriction, not a security one).
+     *
+     * Returns the greeting text plus the tool traffic, which is persisted with
+     * the turn so a generated picture shows in the chat like any other.
+     */
+    private suspend fun requestGreeting(gateway: GatewayClient): Pair<String, List<MessageDto>> {
+        val app = eternApp() ?: return streamGreeting(gateway) to emptyList()
+        val runner = object : ToolRunner {
+            override val label = "outreach"
+            override var turnId: String = "unknown"
+            override suspend fun definitions(): JSONArray? =
+                app.gatewayToolRunner.definitions()?.let(::narrowOutreachTools)
+            override suspend fun execute(calls: List<ToolCall>): List<ToolResult> =
+                app.gatewayToolRunner.execute(calls)
+        }
+        runner.turnId = dev.eternai.core.mintTurnId()
+        val outcome = ToolLoop(app.outreachEngine, runner, runner.turnId).run(
+            buildGreetingMessages(),
+            onTool = { result -> Log.i(TAG, "outreach tool ${result.name} ok=${result.ok}") },
+            onChunk = { },
+            onGenerate = { },
+            stopRequested = { false },
+        )
+        return outcome.text.trim() to outcome.steps
+    }
+
+    /** Streams a greeting with no tools — used only as a degradation path. */
+    private suspend fun streamGreeting(gateway: GatewayClient): String {
         val body = JSONObject()
             .put("model", "etern")
             .put("stream", true)
-            .put("messages", buildGreetingMessages())
-        // No tools: outreach is a one-line hello, nothing more.
+            .put("messages", JSONArray(buildGreetingMessages().map { m ->
+                JSONObject().put("role", m.role).put("content", m.content)
+            }))
         val text = StringBuilder()
         gateway.chatStream(device!!, body.toString()) { payload ->
             val choice = JSONObject(payload).optJSONArray("choices")?.optJSONObject(0)
@@ -177,15 +221,24 @@ class OutreachWorker(
         return text.toString().trim()
     }
 
+    /** The desktop tool list narrowed to the outreach-safe subset. */
+    private fun narrowOutreachTools(tools: JSONArray): JSONArray = JSONArray().apply {
+        for (i in 0 until tools.length()) {
+            val tool = tools.optJSONObject(i) ?: continue
+            val name = tool.optJSONObject("function")?.optString("name") ?: continue
+            if (name == "recall" || name == "generate_image") put(tool)
+        }
+    }
+
     /**
      * Personality + a slice of recent conversation + MEMORY.md, wrapped in a short
      * instruction to say one brief thing. Kept deliberately small: this is a
-     * greeting, not a turn of work.
+     * greeting, with the option of a picture or a remembered detail.
      */
-    private fun buildGreetingMessages(): JSONArray {
-        val messages = JSONArray()
+    private fun buildGreetingMessages(): List<MessageDto> {
+        val messages = mutableListOf<MessageDto>()
         PersonalityPrompt.message(prefs.personality)?.let {
-            messages.put(JSONObject().put("role", it.role).put("content", it.content))
+            messages += MessageDto(role = it.role, content = it.content, name = null, toolCalls = null, toolCallId = null)
         }
 
         val memory = LocalMemoryStore(File(applicationContext.filesDir, "memory/MEMORY.md")).read()
@@ -201,7 +254,7 @@ class OutreachWorker(
                 append(tail)
             }
         }
-        messages.put(JSONObject().put("role", "system").put("content", contextBlock))
+        messages += MessageDto(role = "system", content = contextBlock, name = null, toolCalls = null, toolCallId = null)
         return messages
     }
 
@@ -265,7 +318,9 @@ class OutreachWorker(
                 "Write one short, warm message in your usual voice â€” a simple check-in is " +
                 "fine, or you may reference something from the recent conversation if it " +
                 "feels natural. No questions about your capabilities, no preamble, " +
-                "1-2 sentences at most."
+                "1-2 sentences at most. You have a picture and your own long-term memory " +
+                "tools available if a moment calls for one, but do not reach for them " +
+                "just to show off a tool."
 
         /** Schedules the periodic wake; called after pairing and at each cold start. */
         fun schedule(context: Context) {
