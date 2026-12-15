@@ -301,8 +301,11 @@ pub fn desktop_tools() -> Vec<ToolSpec> {
             name: tool::RECALL,
             description: "Query MEMORY.md instead of reading the whole file: by category, by tag, \
                           by keyword, or facts saved within a recent window. Returns full lines \
-                          (with date and provenance), oldest first, keeping at most `limit` of \
-                          the newest. Omit all filters to list the newest facts.",
+                          (with date and provenance) and a relevance score, best first. Scoring is \
+                          deterministic: durable categories (user_fact, relationship, \
+                          user_preference) never fade; other categories and untagged lines lose \
+                          ranking weight with age but are never deleted. Keeps at most `limit` \
+                          results. Omit all filters to list the strongest facts.",
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -866,6 +869,34 @@ fn normalise_tag(raw: &str) -> String {
         out.pop();
     }
     out
+}
+
+/// Categories that never fade in the recall ranking: durable facts about the
+/// user and the user's life. Events, patterns, project updates — and legacy
+/// untagged lines — instead decay softly along a recency curve, in ranking
+/// only: storage is append-only and nothing is ever hard-deleted.
+const PERMANENT_MEMORY_CATEGORIES: [&str; 3] = ["user_fact", "relationship", "user_preference"];
+
+/// A fading fact loses half of its recency bonus after this many elapsed days.
+const MEMORY_DECAY_HALF_LIFE_DAYS: f64 = 14.0;
+
+/// Deterministic recall ranking score in (1.0, 2.0]:
+/// * permanent categories score exactly 2.0, always;
+/// * everything else scores `1.0 + 0.5 ** (age_days / half_life)`, so a fresh
+///   fact ties with permanent ones and a very old one approaches 1.0 without
+///   ever dropping out of results.
+///
+/// Deliberately policy-only: no model-issued confidence or embeddings.
+fn memory_relevance_score(category: Option<&str>, saved_ms: Option<i64>, now_ms: i64) -> f64 {
+    let permanent = matches!(category, Some(c) if PERMANENT_MEMORY_CATEGORIES.contains(&c));
+    if permanent {
+        return 2.0;
+    }
+    let age_days = saved_ms
+        .filter(|ts| *ts <= now_ms)
+        .map(|ts| (now_ms - ts) as f64 / 86_400_000.0)
+        .unwrap_or(0.0);
+    1.0 + 0.5f64.powf((age_days / MEMORY_DECAY_HALF_LIFE_DAYS).max(0.0))
 }
 
 impl MemoryFact {
@@ -1545,8 +1576,9 @@ impl ToolRuntime {
             None
         };
 
-        // File order is chronological, so filtered lines come back newest-last.
-        let mut matched: Vec<Value> = Vec::new();
+        // Collect matches, then rank by relevance so the `limit` cap keeps
+        // the strongest facts rather than simply the newest ones.
+        let mut matched: Vec<(f64, i64, Value)> = Vec::new();
         for line in text.lines() {
             let line = line.trim_end();
             if line.is_empty() {
@@ -1571,13 +1603,32 @@ impl ToolRuntime {
                     _ => continue,
                 }
             }
-            matched.push(json!({ "line": parsed.line.clone(), "fact": parsed.fact.clone() }));
+            let score = memory_relevance_score(parsed.category.as_deref(), parsed.saved_ms, now_ms);
+            matched.push((
+                score,
+                parsed.saved_ms.unwrap_or(i64::MIN),
+                json!({
+                    "line": parsed.line.clone(),
+                    "fact": parsed.fact.clone(),
+                    "score": (score * 100.0).round() / 100.0,
+                }),
+            ));
         }
 
         let total_matched = matched.len();
-        // Keep the newest `limit` entries, still oldest-first.
-        let start = total_matched.saturating_sub(limit);
-        let returned: Vec<Value> = matched[start..].to_vec();
+        // Best score first; ties break newest-first; a non-positive now_ms
+        // (no clock in the harness) degrades to pure chronology.
+        matched.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.1.cmp(&a.1))
+        });
+        if now_ms <= 0 {
+            matched.sort_by_key(|m| m.1);
+            matched.reverse();
+        }
+        let returned: Vec<Value> =
+            matched.into_iter().take(limit).map(|(_, _, v)| v).collect();
 
         Ok(ToolResult::new(json!({
             "status": "ok",
@@ -2358,11 +2409,131 @@ mod tests {
             .unwrap();
         assert_eq!(out.content["count"], 3);
 
-        // No filters: newest `limit` wins.
+        // No filters: the strongest `limit` entries win. All three facts are
+        // permanent-category here, so recency still breaks the tie.
         let out = rt.execute(tool::RECALL, &json!({"limit": 2}), "m", "t", now).unwrap();
         assert_eq!(out.content["total_matched"], 3);
         assert_eq!(out.content["count"], 2);
         assert_eq!(out.content["truncated"], true);
+        assert!(out.content["facts"][0]["fact"]
+            .as_str()
+            .unwrap()
+            .contains("sister called"));
+    }
+
+    #[test]
+    fn recall_ranks_by_soft_decay_and_keeps_old_facts() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = runtime(tmp.path(), DeviceProfile::Desktop);
+        let now = 1_700_000_000_000i64;
+
+        // A very old fading fact and a very fresh fading fact.
+        rt.execute(
+            tool::REMEMBER,
+            &json!({"fact": "old event fact", "category": "event"}),
+            "m",
+            "t",
+            now - 400 * 86_400_000,
+        )
+        .unwrap();
+        rt.execute(
+            tool::REMEMBER,
+            &json!({"fact": "fresh event fact", "category": "event"}),
+            "m",
+            "t",
+            now - 86_400_000,
+        )
+        .unwrap();
+
+        // An ancient permanent fact: still present, never decayed.
+        rt.execute(
+            tool::REMEMBER,
+            &json!({"fact": "ancient user fact", "category": "user_fact"}),
+            "m",
+            "t",
+            now - 400 * 86_400_000,
+        )
+        .unwrap();
+
+        // Legacy line written straight to storage (untagged).
+        std::fs::write(
+            tmp.path().join("memory/MEMORY.md"),
+            std::fs::read_to_string(tmp.path().join("memory/MEMORY.md")).unwrap()
+                + "- [2020-01-01 00:00:00] (m turn=old) legacy untagged fact\n",
+        )
+        .unwrap();
+
+        let out = rt.execute(tool::RECALL, &json!({}), "m", "t", now).unwrap();
+        let facts: Vec<(String, f64)> = out.content["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["fact"].as_str().unwrap().to_string(),
+                    f["score"].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(facts.len(), 4, "nothing is ever dropped from storage");
+
+        let find = |needle: &str| {
+            facts
+                .iter()
+                .position(|(f, _)| f.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} missing from {facts:?}"))
+        };
+        // Permanent facts score a flat 2.0, so an ancient one still leads a
+        // fresh fading fact (which is just below the curve ceiling).
+        assert!(
+            find("ancient user") < find("fresh event"),
+            "a permanent fact never decays: {facts:?}"
+        );
+        assert!(
+            find("ancient user") < find("old event"),
+            "an old permanent fact still beats a faded event: {facts:?}"
+        );
+        assert!(
+            find("old event") <= find("legacy"),
+            "the legacy fact survives: {facts:?}"
+        );
+        // The 400-day-old fading facts sit at the published 1.0 floor but are
+        // never removed from results.
+        assert!(facts.iter().all(|(_, s)| *s >= 1.0));
+    }
+
+    #[test]
+    fn recall_fresh_facts_beat_equally_old_fading_ones() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = runtime(tmp.path(), DeviceProfile::Desktop);
+        let now = 1_700_000_000_000i64;
+
+        // Two fading facts of equal age: the newer one must rank higher.
+        rt.execute(
+            tool::REMEMBER,
+            &json!({"fact": "mid event a", "category": "event"}),
+            "m",
+            "t",
+            now - 30 * 86_400_000,
+        )
+        .unwrap();
+        rt.execute(
+            tool::REMEMBER,
+            &json!({"fact": "mid event b", "category": "event"}),
+            "m",
+            "t",
+            now - 14 * 86_400_000,
+        )
+        .unwrap();
+
+        let out = rt.execute(tool::RECALL, &json!({}), "m", "t", now).unwrap();
+        let facts: Vec<String> = out.content["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["fact"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(facts[0], "mid event b", "recency breaks equal-category ties: {facts:?}");
     }
 
     #[test]
