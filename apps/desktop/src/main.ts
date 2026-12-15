@@ -1613,6 +1613,9 @@ async function applyCompanionSwitch(id: string) {
   // stored turns. Clearing the snapshot forces the repaint even when both
   // companions happen to hold the same (empty) transcript.
   history.length = 0;
+  // Pending turns are per companion too: leftover in-flight turns from the
+  // previous one would be re-appended to this companion's fresh transcript.
+  pendingTurns.clear();
   chatLog.replaceChildren();
   lastHistorySnapshot = null;
   historySyncError = "";
