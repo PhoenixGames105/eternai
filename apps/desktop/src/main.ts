@@ -1597,9 +1597,7 @@ async function deleteCompanion(c: CompanionRow) {
     };
     setCompanionStatus("ok", `Deleted ${c.name} (${res.turns_deleted ?? 0} turns).`);
     if (activeCompanionId === c.id) {
-      activeCompanionId = DEFAULT_COMPANION_ID;
-      localStorage.setItem(COMPANION_KEY, activeCompanionId);
-      await applyCompanionSwitch(DEFAULT_COMPANION_ID);
+      await switchToCompanion(DEFAULT_COMPANION_ID);
     }
     await loadCompanions();
   } catch (err) {
@@ -1626,8 +1624,19 @@ async function applyCompanionSwitch(id: string) {
   void refreshPersonalityFromGateway();
 }
 
+async function switchToCompanion(id: string) {
+  // Land on the id before switching views: every scoped invoke and turn
+  // record reads companionArg(), so a later assignment would repaint the
+  // previous companion's history and misroute new turns.
+  if (activeCompanionId !== id) {
+    activeCompanionId = id;
+    localStorage.setItem(COMPANION_KEY, activeCompanionId);
+  }
+  await applyCompanionSwitch(id);
+}
+
 companionSelect.addEventListener("change", async () => {
-  await applyCompanionSwitch(companionSelect.value);
+  await switchToCompanion(companionSelect.value);
 });
 
 document.getElementById("companion-create")!.addEventListener("click", async () => {
@@ -1643,7 +1652,7 @@ document.getElementById("companion-create")!.addEventListener("click", async () 
     companionNewId.value = "";
     companionNewName.value = "";
     await loadCompanions();
-    await applyCompanionSwitch(id);
+    await switchToCompanion(id);
   } catch (err) {
     setCompanionStatus("err", String(err));
   }
