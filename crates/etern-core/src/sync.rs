@@ -77,6 +77,7 @@ impl SyncTurn {
             },
             device_id: device_id.to_string(),
             seq: self.seq,
+            companion_id: crate::domain::default_companion_id(),
             messages: self.messages.clone(),
         })
     }
@@ -89,6 +90,10 @@ impl SyncTurn {
 pub struct SyncBatch {
     pub device_id: String,
     pub turns: Vec<SyncTurn>,
+    /// Which companion the batch belongs to. Older clients omit it and it
+    /// defaults to the default companion.
+    #[serde(default)]
+    pub companion_id: Option<String>,
 }
 
 /// Result of a push. `accepted` counts newly stored turns, `duplicates` counts

@@ -173,6 +173,12 @@ impl Message {
 /// Turns are the unit the trimmer cuts on. Cutting inside a turn would orphan a
 /// tool result from the assistant message that requested it, which the desktop
 /// chat template rejects outright.
+/// The companion a wire payload belongs to when none is named. Kept in the
+/// domain module so both hand-built turns and serde defaults agree.
+pub fn default_companion_id() -> String {
+    crate::store::DEFAULT_COMPANION_ID.to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Turn {
     pub id: TurnId,
@@ -182,6 +188,11 @@ pub struct Turn {
     pub model: String,
     pub device_id: String,
     pub seq: i64,
+    /// Which companion this exchange belongs to. Defaults to `"default"`;
+    /// every conversation-window query filters on it. Wire-friendly default
+    /// keeps bodies produced before companions existed parseable.
+    #[serde(default = "default_companion_id")]
+    pub companion_id: String,
     pub messages: Vec<Message>,
 }
 
@@ -195,6 +206,7 @@ impl Turn {
             model: String::new(),
             device_id: device_id.into(),
             seq,
+            companion_id: default_companion_id(),
             messages,
         }
     }

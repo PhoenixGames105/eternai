@@ -286,6 +286,8 @@ fn to_turn(t: TurnDto) -> Result<Turn, EternError> {
         model: t.model,
         device_id: t.device_id,
         seq: t.seq,
+        // TurnDto predates companions; the phone always means the default one.
+        companion_id: etern_core::DEFAULT_COMPANION_ID.to_string(),
         messages: t.messages.into_iter().map(to_message).collect(),
     })
 }
@@ -362,6 +364,9 @@ pub fn new_chat_turn(
         model,
         device_id,
         seq,
+        // Phone-minted turns are default-companion until the companion API
+        // carries an id; the gateway falls back to "default" either way.
+        companion_id: etern_core::DEFAULT_COMPANION_ID.to_string(),
         messages,
     };
     Ok(from_turn(&turn))
@@ -645,8 +650,16 @@ pub fn parse_paired_device(json: String) -> Result<DeviceIdentity, EternError> {
 /// When the outbox exceeds the cap the *newest* turns go first and the flag
 /// reports the truncation; the remainder follows in the next push because the
 /// outbox is only cleared after an ack.
+///
+/// `companion_id` names the companion the batch belongs to; an empty or
+/// missing value means the default companion (old gateway builds ignore the
+/// field).
 #[uniffi::export]
-pub fn push_request_json(device_id: String, turns: Vec<SyncTurnDto>) -> PushRequestBody {
+pub fn push_request_json(
+    device_id: String,
+    turns: Vec<SyncTurnDto>,
+    companion_id: Option<String>,
+) -> PushRequestBody {
     let mut sorted = turns;
     sorted.sort_by_key(|t| t.seq);
     let truncated = sorted.len() > MAX_SYNC_BATCH;
@@ -657,6 +670,7 @@ pub fn push_request_json(device_id: String, turns: Vec<SyncTurnDto>) -> PushRequ
     let count = sorted.len();
     let json = serde_json::json!({
         "device_id": device_id,
+        "companion_id": companion_id,
         "turns": sorted
             .iter()
             .map(|t| {
@@ -949,6 +963,7 @@ pub fn window_query_string(
     response_reserve: i64,
     overhead: i64,
     device_id: String,
+    companion_id: Option<String>,
 ) -> String {
     let ctx = if edge_ctx <= 0 {
         DEFAULT_EDGE_CTX
@@ -965,10 +980,21 @@ pub fn window_query_string(
     } else {
         overhead
     };
-    format!(
-        "edge_ctx={ctx}&response_reserve={reserve}&overhead_tokens={overhead}&device_id={}",
-        url_encode(&device_id)
-    )
+    let companion = companion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    match companion {
+        Some(c) => format!(
+            "edge_ctx={ctx}&response_reserve={reserve}&overhead_tokens={overhead}&device_id={}&companion_id={}",
+            url_encode(&device_id),
+            url_encode(c)
+        ),
+        None => format!(
+            "edge_ctx={ctx}&response_reserve={reserve}&overhead_tokens={overhead}&device_id={}",
+            url_encode(&device_id)
+        ),
+    }
 }
 
 /// Percent-encodes everything outside RFC 3986 unreserved characters. Device
@@ -1267,9 +1293,10 @@ mod tests {
                 messages: vec![msg("user", "a")],
             },
         ];
-        let body = push_request_json("dev".into(), turns);
+        let body = push_request_json("dev".into(), turns, Some("nova".into()));
         let v: serde_json::Value = serde_json::from_str(&body.json).unwrap();
         assert_eq!(v["device_id"], "dev");
+        assert_eq!(v["companion_id"], "nova");
         assert_eq!(v["turns"][0]["seq"], 1, "sorted oldest-first");
         assert_eq!(v["turns"][1]["seq"], 2);
         assert!(!body.truncated);
@@ -1287,7 +1314,7 @@ mod tests {
                 messages: vec![msg("user", "x")],
             })
             .collect();
-        let body = push_request_json("dev".into(), turns);
+        let body = push_request_json("dev".into(), turns, None);
         assert!(body.truncated);
         assert_eq!(body.count, MAX_SYNC_BATCH as i64);
         let v: serde_json::Value = serde_json::from_str(&body.json).unwrap();
@@ -1307,6 +1334,7 @@ mod tests {
                 offline: true,
                 messages: vec![m],
             }],
+            None,
         );
         let v: serde_json::Value = serde_json::from_str(&body.json).unwrap();
         let msg0 = &v["turns"][0]["messages"][0];
@@ -1446,7 +1474,7 @@ mod tests {
     fn edge_tools_advertise_the_reduced_set() {
         let rt = edge_tools("defs");
         let defs: serde_json::Value = serde_json::from_str(&rt.definitions()).unwrap();
-        assert_eq!(defs.as_array().map(|a| a.len()), Some(5));
+        assert_eq!(defs.as_array().map(|a| a.len()), Some(6));
         assert_eq!(
             rt.names(),
             vec![
@@ -1454,6 +1482,7 @@ mod tests {
                 "write_file".to_string(),
                 "list_dir".to_string(),
                 "remember".to_string(),
+                "recall".to_string(),
                 "grep".to_string()
             ]
         );
@@ -1586,15 +1615,20 @@ mod tests {
 
     #[test]
     fn window_query_matches_edge_budget_inputs() {
-        let q = window_query_string(8192, 700, 400, "Z Fold 5".into());
+        let q = window_query_string(8192, 700, 400, "Z Fold 5".into(), None);
         assert_eq!(
             q,
             "edge_ctx=8192&response_reserve=700&overhead_tokens=400&device_id=Z%20Fold%205"
         );
         // Defaults kick in the same way edge_budget clamps them.
-        let d = window_query_string(0, -1, -1, "p".into());
+        let d = window_query_string(0, -1, -1, "p".into(), None);
         assert!(d.starts_with(
             "edge_ctx=8192&response_reserve=700&overhead_tokens=400&device_id=p"
         ));
+        // A non-empty companion id is appended for scoping; blank is ignored.
+        let c = window_query_string(8192, 700, 400, "p".into(), Some("nova".into()));
+        assert!(c.ends_with("&device_id=p&companion_id=nova"));
+        let blank = window_query_string(8192, 700, 400, "p".into(), Some(" ".into()));
+        assert!(!blank.contains("companion_id"));
     }
 }

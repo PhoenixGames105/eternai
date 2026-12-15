@@ -30,7 +30,7 @@ pub use journal::{
     day_bounds, day_of, DailyOutcome, ExtractiveSummarizer, Journal, Summarizer,
     DAY_BOUNDARY_HOUR,
 };
-pub use store::{DeviceRecord, JournalKind, SearchHit, Store};
+pub use store::{DeviceRecord, JournalKind, SearchHit, Store, DEFAULT_COMPANION_ID};
 pub use sync::{Outbox, PushAck, SyncBatch, SyncTurn, MAX_SYNC_BATCH};
 pub use tier::{
     assemble, truncate_to_tokens, Assembly, DeviceProfile, TierBudget, TierTruncation,

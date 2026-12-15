@@ -63,7 +63,10 @@ fn error(status: StatusCode, message: impl std::fmt::Display) -> Response {
 
 /// Validates a batch before touching the store, materialising wire turns as
 /// canonical ones. Errors are returned as human-readable rejections.
-fn validate_batch(batch: &SyncBatch) -> Result<Vec<(Turn, bool)>, String> {
+///
+/// `companion` (parsed from the push body) is applied to every turn; turns
+/// pushed while the phone ran as a non-default companion land under it.
+fn validate_batch(batch: &SyncBatch, companion: &str) -> Result<Vec<(Turn, bool)>, String> {
     if batch.device_id.trim().is_empty() {
         return Err("device_id is required".into());
     }
@@ -80,9 +83,11 @@ fn validate_batch(batch: &SyncBatch) -> Result<Vec<(Turn, bool)>, String> {
         .turns
         .iter()
         .map(|st| {
-            st.to_turn(&batch.device_id, EDGE_MODEL_LABEL)
-                .map(|turn| (turn, st.offline))
-                .map_err(|e| format!("turn {}: {e}", st.turn_id))
+            let mut turn = st
+                .to_turn(&batch.device_id, EDGE_MODEL_LABEL)
+                .map_err(|e| format!("turn {}: {e}", st.turn_id))?;
+            turn.companion_id = companion.to_string();
+            Ok((turn, st.offline))
         })
         .collect()
 }
@@ -101,7 +106,21 @@ async fn push(
         Ok(b) => b,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
-    let turns = match validate_batch(&batch) {
+    // Unknown-to-the-gateway companion ids (created only on the phone) are
+    // registered on first sight so the turns always land under a real one.
+    let companion = batch
+        .companion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .unwrap_or(etern_core::DEFAULT_COMPANION_ID)
+        .to_string();
+    if companion != etern_core::DEFAULT_COMPANION_ID {
+        if let Err(e) = state.store.ensure_companion(&companion, &companion, None) {
+            tracing::warn!(error = %e, companion, "ensure_companion failed during push");
+        }
+    }
+    let turns = match validate_batch(&batch, &companion) {
         Ok(t) => t,
         Err(msg) => return error(StatusCode::BAD_REQUEST, msg),
     };
@@ -175,6 +194,7 @@ async fn push(
 
     tracing::info!(
         device = %device_id,
+        companion = %companion,
         accepted = accepted_count,
         duplicates,
         journal = journal_file.as_deref().unwrap_or("-"),
@@ -190,7 +210,9 @@ async fn push(
 }
 
 /// Inserts a new sync turn, repairing a stale/reused device sequence instead
-/// of treating a different turn as an idempotent replay.
+/// of treating a different turn as an idempotent replay. Sequences are
+/// allocated inside the turn's companion so switching companions on the phone
+/// never disturbs either companion's seq space.
 fn insert_sync_turn(store: &etern_core::Store, mut turn: Turn) -> Result<Option<Turn>, String> {
     let id = turn.id.to_string();
     for _ in 0..SYNC_SEQ_RETRIES {
@@ -199,7 +221,7 @@ fn insert_sync_turn(store: &etern_core::Store, mut turn: Turn) -> Result<Option<
         }
 
         let max_seq = store
-            .max_seq_for_device(&turn.device_id)
+            .max_seq_for_device_companion(&turn.device_id, &turn.companion_id)
             .map_err(|e| e.to_string())?;
         turn.seq = turn.seq.max(max_seq.saturating_add(1));
         match store.insert_turn(&turn) {
@@ -230,6 +252,8 @@ pub struct WindowQuery {
     /// Build the window for this device: it receives desktop chat turns plus
     /// *its own* synced turns, never another device's offline batches.
     pub device_id: Option<String>,
+    /// Restrict the window to one companion; omitted means the default.
+    pub companion_id: Option<String>,
 }
 
 /// Response adds the store watermark to the core proposal so the phone can
@@ -254,20 +278,37 @@ async fn window_endpoint(
     }
 
     let device_id = q.device_id.unwrap_or_default();
+    let companion = q
+        .companion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .unwrap_or(etern_core::DEFAULT_COMPANION_ID)
+        .to_string();
     let store = state.store.clone();
     let device_for_filter = device_id.clone();
+    let companion_for_filter = companion.clone();
     let loaded = tokio::task::spawn_blocking(move || {
         store
-            .latest_turns(MAX_WINDOW_CANDIDATES)
-            .map(|all| latest_for_device(&all, &device_for_filter))
+            .latest_conversation_turns_for_device_companion(
+                MAX_WINDOW_CANDIDATES,
+                &device_for_filter,
+                &companion_for_filter,
+            )
     })
     .await;
 
-    let candidates = match loaded {
+    let mut candidates = match loaded {
         Ok(Ok(turns)) => turns,
         Ok(Err(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    // The store query includes the device's own sync turns; re-label them as
+    // chat so the trimmer's ChatOnly pass keeps them (foreign sync turns were
+    // already excluded by the query).
+    for t in candidates.iter_mut() {
+        t.kind = etern_core::TurnKind::Chat;
+    }
     let store_head_ts = candidates.last().map(|t| t.ts);
 
     let req = WindowRequest {
@@ -446,24 +487,6 @@ async fn sync_personality(
     }
 }
 
-/// Newest slice the given device may hold: chat turns from anywhere (the
-/// shared conversation) plus this device's own synced turns, re-labelled as
-/// chat so the `TrimPolicy::ChatOnly` pass keeps them. Foreign `sync` turns
-/// stay private; `journal`/`system` turns never enter an edge window.
-fn latest_for_device(all: &[Turn], device_id: &str) -> Vec<Turn> {
-    let mut out: Vec<Turn> = all
-        .iter()
-        .filter(|t| {
-            t.kind == TurnKind::Chat || (t.kind == TurnKind::Sync && t.device_id == device_id)
-        })
-        .cloned()
-        .collect();
-    for t in out.iter_mut() {
-        t.kind = TurnKind::Chat;
-    }
-    // latest_turns returns chronological order; keep it.
-    out
-}
 
 /// Body of `POST /etern/history/clear`. The acknowledgement is mandatory:
 /// the operation is unrecoverable, and a stray `curl` should not be able to
@@ -476,6 +499,9 @@ pub struct ClearRequest {
     /// everything.
     #[serde(default)]
     pub device_id: Option<String>,
+    /// Restrict the purge to one companion; omitted means the default.
+    #[serde(default)]
+    pub companion_id: Option<String>,
 }
 
 /// `POST /etern/history/clear` — purge turns from the desktop store.
@@ -507,10 +533,19 @@ async fn clear_history(
         );
     }
 
+    let companion = req
+        .companion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .unwrap_or(etern_core::DEFAULT_COMPANION_ID)
+        .to_string();
     let scope = match (&outcome, req.device_id.as_deref()) {
-        (auth::AuthOutcome::Owner, None) => None,
-        (auth::AuthOutcome::Owner, Some(device)) => Some(device.to_string()),
-        (auth::AuthOutcome::Device(record), None) => Some(record.id.clone()),
+        // Everything, or everything within the requested companion.
+        (auth::AuthOutcome::Owner, None) if companion == etern_core::DEFAULT_COMPANION_ID => None,
+        (auth::AuthOutcome::Owner, None) => Some((None, companion)),
+        (auth::AuthOutcome::Owner, Some(device)) => Some((Some(device.to_string()), companion)),
+        (auth::AuthOutcome::Device(record), None) => Some((Some(record.id.clone()), companion)),
         (auth::AuthOutcome::Device(record), Some(device)) => {
             if device != record.id {
                 return error(
@@ -518,14 +553,17 @@ async fn clear_history(
                     format!("device {} may not clear device {device}", record.id),
                 );
             }
-            Some(record.id.clone())
+            Some((Some(record.id.clone()), companion))
         }
     };
 
     let store = state.store.clone();
     let cleared = match tokio::task::spawn_blocking(move || match scope {
         None => store.delete_all_turns(),
-        Some(device) => store.delete_turns_for_device(&device),
+        Some((Some(device), companion)) => {
+            store.delete_turns_for_device_companion(&device, &companion)
+        }
+        Some((None, companion)) => store.delete_turns_for_companion(&companion),
     })
     .await
     {
@@ -736,6 +774,7 @@ mod tests {
         serde_json::to_vec(&SyncBatch {
             device_id: device.to_string(),
             turns,
+            companion_id: None,
         })
         .unwrap()
     }

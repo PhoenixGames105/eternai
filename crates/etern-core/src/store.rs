@@ -127,7 +127,12 @@ pub struct DeviceRecord {
     pub revoked: bool,
 }
 
+/// The companion id every pre-multi-companion turn belongs to. Schema
+/// DEFAULT, store fallbacks, and the phone's default companion all use it.
+pub const DEFAULT_COMPANION_ID: &str = "default";
+
 /// A companion: one conversation context with independent memory and history.
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Companion {
     pub id: String,
@@ -172,6 +177,29 @@ impl Store {
         })
     }
 
+    /// Registers a companion if it is not already known and returns it.
+    /// Sync endpoints call this opportunistically so a turn pushed for a
+    /// companion installed only on the phone still lands somewhere queryable.
+    pub fn ensure_companion(
+        &self,
+        id: &str,
+        name: &str,
+        personality: Option<&str>,
+    ) -> CoreResult<Companion> {
+        if let Some(existing) = self.companion_by_id(id)? {
+            return Ok(existing);
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        self.register_companion(id, name, personality, now)?;
+        self.companion_by_id(id)?
+            .ok_or_else(|| {
+                CoreError::io(
+                    "companion",
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "companion vanished after registration"),
+                )
+            })
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -184,9 +212,14 @@ impl Store {
         let tx = conn.unchecked_transaction()?;
 
         let id = turn.id.to_string();
+        let companion = if turn.companion_id.trim().is_empty() {
+            DEFAULT_COMPANION_ID
+        } else {
+            turn.companion_id.as_str()
+        };
         let inserted = tx.execute(
-            "INSERT OR IGNORE INTO turns (id, ts, kind, engine, model, device_id, seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT OR IGNORE INTO turns (id, ts, kind, engine, model, device_id, seq, companion_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 id,
                 turn.ts,
@@ -194,7 +227,8 @@ impl Store {
                 turn.engine.as_str(),
                 turn.model,
                 turn.device_id,
-                turn.seq
+                turn.seq,
+                companion
             ],
         )?;
 
@@ -324,14 +358,26 @@ impl Store {
         n: usize,
         device_id: &str,
     ) -> CoreResult<Vec<Turn>> {
+        self.latest_conversation_turns_for_device_companion(n, device_id, DEFAULT_COMPANION_ID)
+    }
+
+    /// Like [`Store::latest_conversation_turns_for_device`] but restricted to
+    /// one companion; the `companion_id` filter keeps conversations apart.
+    pub fn latest_conversation_turns_for_device_companion(
+        &self,
+        n: usize,
+        device_id: &str,
+        companion_id: &str,
+    ) -> CoreResult<Vec<Turn>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT rowid FROM turns
-             WHERE kind = 'chat' OR (kind = 'sync' AND device_id = ?1)
+             WHERE companion_id = ?3
+               AND (kind = 'chat' OR (kind = 'sync' AND device_id = ?1))
              ORDER BY ts DESC, rowid DESC LIMIT ?2",
         )?;
         let rowids: Vec<i64> = stmt
-            .query_map(params![device_id, n as i64], |r| r.get(0))?
+            .query_map(params![device_id, n as i64, companion_id], |r| r.get(0))?
             .filter_map(Result::ok)
             .collect();
         drop(stmt);
@@ -501,6 +547,25 @@ impl Store {
             .unwrap_or(0))
     }
 
+    /// Max sequence a device has used *within one companion*. The gateway
+    /// allocates push sequences in this space so a companion switch does not
+    /// bump the global per-device watermark and inflate the phone's clock.
+    pub fn max_seq_for_device_companion(
+        &self,
+        device_id: &str,
+        companion_id: &str,
+    ) -> CoreResult<i64> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM turns WHERE device_id = ?1 AND companion_id = ?2",
+                params![device_id, companion_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
     /// Lists all companions, ordered by creation time.
     pub fn list_companions(&self) -> CoreResult<Vec<Companion>> {
         let conn = self.lock();
@@ -648,6 +713,42 @@ impl Store {
         Ok(turns)
     }
 
+    /// Deletes every turn of one companion, returning how many went. Used by
+    /// companion deletion so removing a companion takes its whole transcript.
+    pub fn delete_turns_for_companion(&self, companion_id: &str) -> CoreResult<u64> {
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction()?;
+        let turns =
+            tx.execute("DELETE FROM turns WHERE companion_id = ?1", params![companion_id])? as u64;
+        tx.execute(
+            "DELETE FROM turns_fts WHERE turn_id NOT IN (SELECT id FROM turns)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(turns)
+    }
+
+    /// Like [`Store::delete_turns_for_device`] but scoped to one companion,
+    /// plus an optional companion filter on the owner-wide purge.
+    pub fn delete_turns_for_device_companion(
+        &self,
+        device_id: &str,
+        companion_id: &str,
+    ) -> CoreResult<u64> {
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction()?;
+        let turns = tx.execute(
+            "DELETE FROM turns WHERE device_id = ?1 AND companion_id = ?2",
+            params![device_id, companion_id],
+        )? as u64;
+        tx.execute(
+            "DELETE FROM turns_fts WHERE turn_id NOT IN (SELECT id FROM turns)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(turns)
+    }
+
     /// Deletes exactly one turn by id, returning how many rows went (0 or 1).
     ///
     /// This is the surgical lever behind "remove that message from my context":
@@ -696,6 +797,9 @@ fn row_to_turn(_conn: &Connection, row: &Row<'_>) -> rusqlite::Result<Turn> {
         model: row.get("model")?,
         device_id: row.get("device_id")?,
         seq: row.get("seq")?,
+        companion_id: row
+            .get::<_, Option<String>>("companion_id")?
+            .unwrap_or_else(|| DEFAULT_COMPANION_ID.to_string()),
         messages: Vec::new(),
     })
 }
@@ -703,7 +807,7 @@ fn row_to_turn(_conn: &Connection, row: &Row<'_>) -> rusqlite::Result<Turn> {
 fn turn_by_rowid(conn: &Connection, rowid: i64) -> CoreResult<Option<Turn>> {
     let mut turn = conn
         .query_row(
-            "SELECT id, ts, kind, engine, model, device_id, seq FROM turns WHERE rowid = ?1",
+            "SELECT id, ts, kind, engine, model, device_id, seq, companion_id FROM turns WHERE rowid = ?1",
             params![rowid],
             |r| row_to_turn(conn, r),
         )
@@ -956,6 +1060,42 @@ mod tests {
         assert_eq!(store.search("good", 10).unwrap().len(), 1);
         assert_eq!(store.max_seq_for_device("pixel-7").unwrap(), 0);
         assert_eq!(store.max_seq_for_device("desktop").unwrap(), 1);
+    }
+
+    #[test]
+    fn companion_scoped_turns_are_isolated_from_each_other() {
+        let store = Store::open_in_memory().unwrap();
+        store.ensure_companion("nova", "Nova", None).unwrap();
+
+        let mut here = turn("pixel-7", 1, "talk about monstera");
+        here.companion_id = "nova".to_string();
+        let mut elsewhere = turn("pixel-7", 2, "talk about rust");
+        elsewhere.companion_id = "default".to_string();
+        store.insert_turn(&here).unwrap();
+        store.insert_turn(&elsewhere).unwrap();
+
+        let nova = store.latest_conversation_turns_for_companion(10, "nova").unwrap();
+        assert_eq!(nova.len(), 1);
+        assert_eq!(nova[0].companion_id, "nova");
+
+        let default_chat = store.latest_conversation_turns(10).unwrap();
+        assert_eq!(default_chat.len(), 1);
+        assert_eq!(default_chat[0].companion_id, "default");
+
+        // Per-companion device seq spaces stay independent.
+        assert_eq!(store.max_seq_for_device_companion("pixel-7", "nova").unwrap(), 1);
+        assert_eq!(store.max_seq_for_device_companion("pixel-7", "default").unwrap(), 2);
+
+        // Deleting one companion's turns leaves the other intact.
+        assert_eq!(store.delete_turns_for_companion("nova").unwrap(), 1);
+        assert_eq!(store.latest_conversation_turns(10).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .delete_turns_for_device_companion("pixel-7", "default")
+                .unwrap(),
+            1
+        );
+        assert!(store.all_turns().unwrap().is_empty());
     }
 
     #[test]

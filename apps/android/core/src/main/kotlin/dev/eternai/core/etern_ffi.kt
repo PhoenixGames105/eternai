@@ -803,7 +803,7 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_etern_ffi_fn_func_probe_backoff_ms(`failures`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
-    external fun uniffi_etern_ffi_fn_func_push_request_json(`deviceId`: RustBuffer.ByValue,`turns`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_etern_ffi_fn_func_push_request_json(`deviceId`: RustBuffer.ByValue,`turns`: RustBuffer.ByValue,`companionId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_etern_ffi_fn_func_route(`gatewayReachable`: Byte,`engineServing`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -815,7 +815,7 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_etern_ffi_fn_func_turn_messages(`turn`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_etern_ffi_fn_func_window_query_string(`edgeCtx`: Long,`responseReserve`: Long,`overhead`: Long,`deviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_etern_ffi_fn_func_window_query_string(`edgeCtx`: Long,`responseReserve`: Long,`overhead`: Long,`deviceId`: RustBuffer.ByValue,`companionId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun ffi_etern_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -969,7 +969,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_etern_ffi_checksum_func_probe_backoff_ms() and 0xFFFF) != 13392) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_etern_ffi_checksum_func_push_request_json() and 0xFFFF) != 41165) {
+    if ((lib.uniffi_etern_ffi_checksum_func_push_request_json() and 0xFFFF) != 33810) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_etern_ffi_checksum_func_route() and 0xFFFF) != 38471) {
@@ -987,7 +987,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_etern_ffi_checksum_func_turn_messages() and 0xFFFF) != 62341) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_etern_ffi_checksum_func_window_query_string() and 0xFFFF) != 5870) {
+    if ((lib.uniffi_etern_ffi_checksum_func_window_query_string() and 0xFFFF) != 7757) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_etern_ffi_checksum_method_edgetools_definitions() and 0xFFFF) != 45685) {
@@ -3389,14 +3389,19 @@ public object FfiConverterSequenceTypeTurnDto: FfiConverterRustBuffer<List<TurnD
          * When the outbox exceeds the cap the *newest* turns go first and the flag
          * reports the truncation; the remainder follows in the next push because the
          * outbox is only cleared after an ack.
-         */ fun `pushRequestJson`(`deviceId`: kotlin.String, `turns`: List<SyncTurnDto>): PushRequestBody {
+         *
+         * `companion_id` names the companion the batch belongs to; an empty or
+         * missing value means the default companion (old gateway builds ignore the
+         * field).
+         */ fun `pushRequestJson`(`deviceId`: kotlin.String, `turns`: List<SyncTurnDto>, `companionId`: kotlin.String?): PushRequestBody {
             return FfiConverterTypePushRequestBody.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_etern_ffi_fn_func_push_request_json(
     
         
         FfiConverterString.lower(`deviceId`),
-        FfiConverterSequenceTypeSyncTurnDto.lower(`turns`),_status)
+        FfiConverterSequenceTypeSyncTurnDto.lower(`turns`),
+        FfiConverterOptionalString.lower(`companionId`),_status)
 }
     )
     }
@@ -3493,7 +3498,7 @@ public object FfiConverterSequenceTypeTurnDto: FfiConverterRustBuffer<List<TurnD
          * Sends the same three numbers [`edge_budget`] uses, so the desktop's proposal
          * and the phone's dispose start from an identical budget before the phone's
          * authoritative re-count.
-         */ fun `windowQueryString`(`edgeCtx`: kotlin.Long, `responseReserve`: kotlin.Long, `overhead`: kotlin.Long, `deviceId`: kotlin.String): kotlin.String {
+         */ fun `windowQueryString`(`edgeCtx`: kotlin.Long, `responseReserve`: kotlin.Long, `overhead`: kotlin.Long, `deviceId`: kotlin.String, `companionId`: kotlin.String?): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_etern_ffi_fn_func_window_query_string(
@@ -3502,7 +3507,8 @@ public object FfiConverterSequenceTypeTurnDto: FfiConverterRustBuffer<List<TurnD
         FfiConverterLong.lower(`edgeCtx`),
         FfiConverterLong.lower(`responseReserve`),
         FfiConverterLong.lower(`overhead`),
-        FfiConverterString.lower(`deviceId`),_status)
+        FfiConverterString.lower(`deviceId`),
+        FfiConverterOptionalString.lower(`companionId`),_status)
 }
     )
     }

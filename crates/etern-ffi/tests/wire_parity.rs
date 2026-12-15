@@ -86,7 +86,7 @@ fn pair_body_yields_the_credential_the_client_sends() {
 
 #[test]
 fn push_body_is_what_the_gateway_accepted() {
-    let body = push_request_json("01a1fa20-8ebf-73af-aaec-6fdf3f3ef47a".into(), turns());
+    let body = push_request_json("01a1fa20-8ebf-73af-aaec-6fdf3f3ef47a".into(), turns(), None);
     let sent: serde_json::Value = serde_json::from_str(&body.json).unwrap();
     assert_eq!(sent["device_id"], "01a1fa20-8ebf-73af-aaec-6fdf3f3ef47a");
     assert_eq!(sent["turns"].as_array().unwrap().len(), 2);
@@ -139,7 +139,13 @@ fn window_body_disposes_into_an_8k_edge_context() {
 fn window_query_uses_the_gateways_parameter_names() {
     // Renaming any of these four on the gateway would silently fall back to server
     // defaults, so the names are pinned here.
-    let q = window_query_string(8192, 700, 400, "01a1fa20-8ebf-73af-aaec-6fdf3f3ef47a".into());
+    let q = window_query_string(
+        8192,
+        700,
+        400,
+        "01a1fa20-8ebf-73af-aaec-6fdf3f3ef47a".into(),
+        Some("nova".into()),
+    );
     for key in ["edge_ctx=", "response_reserve=", "overhead_tokens=", "device_id="] {
         assert!(q.contains(key), "missing {key} in {q}");
     }

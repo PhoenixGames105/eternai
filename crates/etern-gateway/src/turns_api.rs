@@ -59,6 +59,11 @@ pub struct RecordRequest {
     /// Model label override. Normally the gateway knows better than the client.
     #[serde(default)]
     pub model: Option<String>,
+    /// Which companion this exchange belongs to. Defaults to
+    /// [`etern_core::DEFAULT_COMPANION_ID`]; the desktop shell sends the
+    /// currently selected companion here.
+    #[serde(default)]
+    pub companion_id: Option<String>,
     /// Epoch milliseconds. Defaults to now; a client recording an exchange that
     /// finished a moment earlier may pass the original start time.
     #[serde(default)]
@@ -76,6 +81,9 @@ pub struct RecordAck {
 #[derive(Debug, Deserialize)]
 struct HistoryQuery {
     limit: Option<usize>,
+    /// Restrict the transcript to one companion; omitted means the default.
+    #[serde(default)]
+    companion_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -89,7 +97,7 @@ fn error(status: StatusCode, message: impl std::fmt::Display) -> Response {
 
 /// Checks the request and builds the canonical turn, leaving `seq` at zero for
 /// the store step to fill in.
-fn validate(req: RecordRequest) -> Result<Turn, String> {
+fn validate(req: RecordRequest) -> Result<(Turn, Option<String>), String> {
     if req.messages.is_empty() {
         return Err("messages is empty".into());
     }
@@ -122,7 +130,14 @@ fn validate(req: RecordRequest) -> Result<Turn, String> {
     if let Some(ts) = req.ts {
         turn = turn.with_ts(ts);
     }
-    Ok(turn)
+    let companion = req
+        .companion_id
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty());
+    turn.companion_id = companion
+        .clone()
+        .unwrap_or_else(|| etern_core::DEFAULT_COMPANION_ID.to_string());
+    Ok((turn, companion))
 }
 
 /// `POST /etern/turns` — record one completed exchange.
@@ -140,8 +155,8 @@ async fn record(
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
     let req_model = parsed.model.clone();
-    let mut turn = match validate(parsed) {
-        Ok(t) => t,
+    let (mut turn, companion_hint) = match validate(parsed) {
+        Ok(v) => v,
         Err(msg) => return error(StatusCode::BAD_REQUEST, msg),
     };
 
@@ -161,6 +176,13 @@ async fn record(
         // The seq space belongs to the device. Recomputing it per attempt means
         // two concurrent recorders cannot silently drop a turn by picking the
         // same number: the loser's insert is ignored and it simply tries again.
+        // A companion that only the client knows about is registered here so
+        // the turn's companion_id always points at a real companion.
+        if let Some(hint) = companion_hint.as_deref() {
+            store
+                .ensure_companion(hint, hint, None)
+                .map_err(|e| e.to_string())?;
+        }
         let mut last_err = String::from("no attempt made");
         for _ in 0..SEQ_RETRIES {
             let seq = store
@@ -226,7 +248,16 @@ async fn history(
         .unwrap_or(MAX_HISTORY_TURNS)
         .clamp(1, MAX_HISTORY_TURNS);
     let store = state.store.clone();
-    match tokio::task::spawn_blocking(move || store.latest_conversation_turns(limit)).await {
+    let companion = query
+        .companion_id
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| etern_core::DEFAULT_COMPANION_ID.to_string());
+    match tokio::task::spawn_blocking(move || {
+        store.latest_conversation_turns_for_companion(limit, &companion)
+    })
+    .await
+    {
         Ok(Ok(turns)) => Json(HistoryResponse { turns }).into_response(),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -257,9 +288,16 @@ async fn device_history(
         auth::AuthOutcome::Owner => None,
         auth::AuthOutcome::Device(device) => Some(device.id),
     };
+    let companion = query
+        .companion_id
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| etern_core::DEFAULT_COMPANION_ID.to_string());
     let loaded = tokio::task::spawn_blocking(move || match device_id {
-        Some(device_id) => store.latest_conversation_turns_for_device(limit, &device_id),
-        None => store.latest_conversation_turns(limit),
+        Some(device_id) => {
+            store.latest_conversation_turns_for_device_companion(limit, &device_id, &companion)
+        }
+        None => store.latest_conversation_turns_for_companion(limit, &companion),
     })
     .await;
 
