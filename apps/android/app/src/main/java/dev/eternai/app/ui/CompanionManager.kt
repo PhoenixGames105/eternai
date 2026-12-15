@@ -94,6 +94,13 @@ fun CompanionManagerSheet(
                 onPublish(companion.id, companion.name, companion.personality)
                 companions = registry.list()
                 showCreateForm = false
+                // Creating implies the user wants to talk to the new companion;
+                // activate it so turns are recorded and synced under its id
+                // instead of silently continuing the previous one.
+                registry.setActive(prefs, companion.id)
+                activeId = companion.id
+                onSelect(companion.id)
+                onDismiss()
             }
         )
     }
@@ -113,6 +120,11 @@ fun CompanionManagerSheet(
                 onPublish(companion.id, companion.name, companion.personality)
                 companions = registry.list()
                 showDuplicateForm = null
+                // Same as create: the duplicate becomes the active companion.
+                registry.setActive(prefs, companion.id)
+                activeId = companion.id
+                onSelect(companion.id)
+                onDismiss()
             }
         )
     }
