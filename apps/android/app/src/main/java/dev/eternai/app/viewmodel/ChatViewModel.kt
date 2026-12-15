@@ -49,6 +49,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
@@ -69,8 +70,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private val eternApp = app as EternApplication
     private val prefs = eternApp.prefs
-    private val localContext = eternApp.context
     private val imageDiskCache = ImageDiskCache(File(app.filesDir, "image-cache"))
+
+    /**
+     * The active companion's context, re-read per use: a companion switch
+     * installs a fresh [LocalContext] on the application, and this ViewModel
+     * outlives it, so caching the reference here would leave the chat pinned
+     * to the old companion's data.
+     */
+    private val localContext: dev.eternai.app.sync.LocalContext get() = eternApp.context
 
     /** Paths whose decode is in flight, so a re-run never cancels them. */
     private val imageLoads = mutableSetOf<String>()
@@ -106,7 +114,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         UiState(
             paired = prefs.paired,
             speakReplies = prefs.speakReplies,
-            personality = prefs.personality,
+            personality = prefs.personalityFor(prefs.activeCompanionId),
             personalitySyncStatus = null,
             edgeMaxTokens = prefs.edgeMaxTokens,
             outreachIdleHours = prefs.outreachIdleHours,
@@ -160,14 +168,54 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+        // Re-collect whenever the companion's context is replaced by a switch:
+        // the old context's flow would otherwise leave the UI showing turns
+        // that belong to a different companion.
         viewModelScope.launch {
-            localContext.turns.collect { turns ->
-                _ui.update { state ->
-                    if (state.busy) state else state.copy(bubbles = contextBubbles(turns))
+            eternApp.contextChange.collectLatest {
+                eternApp.context.turns.collect { turns ->
+                    _ui.update { state ->
+                        if (state.busy) state else state.copy(bubbles = contextBubbles(turns))
+                    }
                 }
             }
         }
     }
+
+    /**
+     * Switches the active companion and reloads the whole per-companion state
+     * (context, transcript cache, outbox, delete queue) from its directory.
+     * Sync is serialised against this, so no flush can straddle the switch.
+     *
+     * If generation is in flight the switch is refused: swapping the context
+     * mid-turn would record the reply into the wrong companion's outbox.
+     */
+    fun switchCompanion(id: String) {
+        if (_ui.value.busy) {
+            _ui.update { it.copy(notice = "wait for the current reply before switching companions") }
+            return
+        }
+        val same = id == localContext.activeId
+        viewModelScope.launch(Dispatchers.IO) {
+            eternApp.switchCompanion(id)
+            val switched = !same
+            // A fresh context starts with the previous companion's bubbles
+            // still on screen; show its cached transcript (usually empty) and
+            // let the background sync pull the full window when reachable.
+            // Re-selecting the active companion only refreshes its name.
+            _ui.update {
+                it.copy(
+                    bubbles = if (switched) emptyList() else it.bubbles,
+                    companionName = companionNameFor(id),
+                    personality = prefs.personalityFor(localContext.activeId),
+                )
+            }
+            if (switched) eternApp.syncNow()
+        }
+    }
+
+    private fun companionNameFor(id: String): String =
+        eternApp.companions.list().firstOrNull { it.id == id }?.name ?: ""
 
     data class Bubble(
         val id: String,
@@ -583,13 +631,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun hideModelPicker() = _ui.update { it.copy(showModels = false) }
 
     fun refreshPersonality() {
-        _ui.update { it.copy(personality = prefs.personality) }
+        val activeId = localContext.activeId
+        _ui.update { it.copy(personality = prefs.personalityFor(activeId)) }
         if (!prefs.paired) return
         viewModelScope.launch(Dispatchers.IO) {
             val report = eternApp.sync.syncPersonality()
             _ui.update {
                 it.copy(
-                    personality = prefs.personality,
+                    personality = prefs.personalityFor(activeId),
                     personalitySyncStatus = report.error?.let { error ->
                         "Saved locally; sync failed: $error"
                     } ?: "Personality synced.",
@@ -654,9 +703,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             }
             return
         }
-        val updatedAt = maxOf(System.currentTimeMillis(), prefs.personalityUpdatedAt + 1)
+        val activeId = localContext.activeId
+        val updatedAt = maxOf(
+            System.currentTimeMillis(),
+            prefs.personalityUpdatedAtFor(activeId) + 1,
+        )
         try {
-            prefs.savePersonality(value, updatedAt)
+            prefs.savePersonalityFor(activeId, value, updatedAt)
         } catch (e: IllegalArgumentException) {
             _ui.update { it.copy(personalitySyncStatus = e.message ?: "personality could not be saved") }
             return
@@ -672,7 +725,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             val report = eternApp.sync.syncPersonality()
             _ui.update {
                 it.copy(
-                    personality = prefs.personality,
+                    personality = prefs.personalityFor(activeId),
                     personalitySyncStatus = report.error?.let { error ->
                         "Saved locally; sync failed: $error"
                     } ?: "Personality saved and synced.",
@@ -769,7 +822,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     val profile = eternApp.sync.syncPersonality()
                     _ui.update {
                         it.copy(
-                            personality = prefs.personality,
+                            personality = prefs.personalityFor(localContext.activeId),
                             personalitySyncStatus = profile.error?.let { error ->
                                 "Saved locally; sync failed: $error"
                             } ?: "Personality synced.",
@@ -777,7 +830,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
 
-                val personalityOverhead = PersonalityPrompt.estimatedTokens(prefs.personality)
+                val activePersonality = prefs.personalityFor(localContext.activeId)
+                val personalityOverhead = PersonalityPrompt.estimatedTokens(activePersonality)
                 val promptMessages: List<MessageDto> = if (engine === gatewayEngine) {
                     // The desktop model has the whole context window, so it gets the
                     // whole transcript the phone holds — not the 8k slice kept for the
@@ -805,7 +859,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 }
 
                 val messages = buildList {
-                    PersonalityPrompt.message(prefs.personality)?.let(::add)
+                    PersonalityPrompt.message(activePersonality)?.let(::add)
                     addAll(promptMessages)
                     add(MessageDto("user", text, null, null, null))
                 }
@@ -955,7 +1009,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             _ui.update {
                 it.copy(
                     notice = describe(outcome),
-                    personality = prefs.personality,
+                    personality = prefs.personalityFor(localContext.activeId),
                     personalitySyncStatus = outcome.personality?.error?.let { error ->
                         "Saved locally; sync failed: $error"
                     } ?: if (outcome.personality != null) "Personality synced." else it.personalitySyncStatus,

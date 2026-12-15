@@ -178,6 +178,13 @@ class OutreachWorker(
     /** The Application singleton, for context/outbox access from the worker. */
     private fun eternApp() = applicationContext as? dev.eternai.app.EternApplication
 
+    /** The companion outreach speaks for: whoever is active in the app right now. */
+    private fun activeCompanionId(): String = eternApp()?.context?.activeId ?: prefs.activeCompanionId
+
+    /** Data directory (memory/journal/transcript) for the active companion. */
+    private fun companionDataDir(): File =
+        eternApp()?.companions?.dataDir(activeCompanionId()) ?: applicationContext.filesDir
+
     /**
      * Asks the high-power model for the greeting, with only `recall` and
      * `generate_image` available. The chat path's engine and runner keep the
@@ -243,11 +250,11 @@ class OutreachWorker(
      */
     private fun buildGreetingMessages(): List<MessageDto> {
         val messages = mutableListOf<MessageDto>()
-        PersonalityPrompt.message(prefs.personality)?.let {
+        PersonalityPrompt.message(prefs.personalityFor(activeCompanionId()))?.let {
             messages += MessageDto(role = it.role, content = it.content, name = null, toolCalls = null, toolCallId = null)
         }
 
-        val memory = LocalMemoryStore(File(applicationContext.filesDir, "memory/MEMORY.md")).read()
+        val memory = LocalMemoryStore(File(companionDataDir(), "memory/MEMORY.md")).read()
         val tail = recentTranscriptTail()
         val contextBlock = buildString {
             append(OUTREACH_INSTRUCTION)
@@ -266,7 +273,7 @@ class OutreachWorker(
 
     /** The last few exchanges as plain prose, newest last, for topic continuity. */
     private fun recentTranscriptTail(): String {
-        val file = File(applicationContext.filesDir, TRANSCRIPT_FILE)
+        val file = File(companionDataDir(), TRANSCRIPT_FILE)
         val turns = runCatching { TranscriptCache(file).read() }.getOrDefault(emptyList())
         return turns.takeLast(TAIL_TURNS).joinToString("\n") { turn ->
             turnMessages(turn)

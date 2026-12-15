@@ -148,6 +148,7 @@ fun ChatScreen(vm: ChatViewModel) {
             prefs = app.prefs,
             registry = app.companions,
             onCompanionChanged = { vm.refreshCompanionName() },
+            onSelect = { vm.switchCompanion(it) },
         )
     }
 

@@ -25,9 +25,14 @@ CREATE TABLE IF NOT EXISTS turns (
 -- Idempotency key for outbox replays. A device re-pushing a turn it already
 -- delivered hits this index and the insert is ignored, not duplicated.
 -- Partial so that locally-created turns with no sync identity (empty
--- device_id) never collide with each other.
+-- device_id) never collide with each other. The companion is part of the
+-- key because seq spaces are per (device, companion): a second companion on
+-- the same phone would otherwise have its seq 1 collide with the first
+-- companion's. Stores created before companions existed still have the old
+-- two-column index, so the drop is unconditional.
+DROP INDEX IF EXISTS idx_turns_device_seq;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_device_seq
-    ON turns (device_id, seq) WHERE device_id != '';
+    ON turns (device_id, companion_id, seq) WHERE device_id != '';
 
 CREATE INDEX IF NOT EXISTS idx_turns_ts ON turns (ts);
 CREATE INDEX IF NOT EXISTS idx_turns_companion ON turns (companion_id);

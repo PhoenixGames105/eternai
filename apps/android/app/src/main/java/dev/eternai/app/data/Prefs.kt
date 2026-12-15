@@ -372,6 +372,27 @@ class Prefs(context: Context) {
         editor.apply()
     }
 
+    /** Reconcile-timestamp for a companion's personality; sync needs it per companion. */
+    fun personalityUpdatedAtFor(companionId: String): Long =
+        if (companionId == "default") personalityUpdatedAt
+        else sp.getLong("personality_${companionId}_updated_at", 0L)
+
+    fun savePersonalityFor(companionId: String, value: String, updatedAt: Long) {
+        require(value.codePointCount(0, value.length) <= MAX_PERSONALITY_CHARS) {
+            "personality must be $MAX_PERSONALITY_CHARS characters or fewer"
+        }
+        require(updatedAt >= 0L) { "personality timestamp cannot be negative" }
+        val editor = sp.edit()
+        if (companionId == "default") {
+            editor.putString(KEY_PERSONALITY, value)
+                .putLong(KEY_PERSONALITY_UPDATED_AT, updatedAt)
+        } else {
+            editor.putString("personality_$companionId", value)
+                .putLong("personality_${companionId}_updated_at", updatedAt)
+        }
+        editor.apply()
+    }
+
     /**
      * Test mode: the worker ignores the deadline/quiet/idle gates and fires on
      * every wake (every ~30 minutes). Off by default; a testing-only shortcut.

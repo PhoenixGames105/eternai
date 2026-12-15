@@ -2,6 +2,7 @@ package dev.eternai.app
 
 import android.app.Application
 import android.util.Log
+import dev.eternai.app.data.CompanionRegistry
 import dev.eternai.app.data.Prefs
 import dev.eternai.app.engine.GatewayEngine
 import dev.eternai.app.engine.LlamaEdgeEngine
@@ -37,19 +38,25 @@ class EternApplication : Application() {
 
     lateinit var prefs: Prefs
         private set
+    lateinit var companions: CompanionRegistry
+        private set
     lateinit var gateway: GatewayClient
         private set
     lateinit var probe: HealthProbe
         private set
-    lateinit var outbox: Outbox
+
+    /** Per-companion state, rebuilt wholesale on a companion switch. */
+    @Volatile
+    internal lateinit var outbox: Outbox
         private set
+    @Volatile
     lateinit var context: LocalContext
         private set
-    lateinit var sync: OutboxSync
-        private set
-
-    /** Turns deleted while offline, replayed against the desktop on the next sync. */
+    @Volatile
     internal lateinit var pendingDeletes: PendingDeletes
+        private set
+    private lateinit var transcriptCache: TranscriptCache
+    lateinit var sync: OutboxSync
         private set
 
     /** Embedded llama.cpp server reached over loopback; the default edge engine. */
@@ -62,6 +69,13 @@ class EternApplication : Application() {
 
     /** Survives activities; cancelled only if the process dies. */
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /**
+     * Bumped each time [context] is replaced by a companion switch, so the
+     * chat UI can re-collect the new context's turns flow.
+     */
+    private val _contextChange = kotlinx.coroutines.flow.MutableStateFlow(0)
+    val contextChange: kotlinx.coroutines.flow.StateFlow<Int> = _contextChange
     private val syncMutex = Mutex()
     private var periodicSyncJob: Job? = null
     private var lastSyncWarning: String? = null
@@ -72,26 +86,10 @@ class EternApplication : Application() {
         super.onCreate()
 
         prefs = Prefs(this)
+        companions = CompanionRegistry(filesDir)
         gateway = GatewayClient(prefs)
         probe = HealthProbe(gateway)
-        outbox = Outbox(File(filesDir, OUTBOX_FILE).absolutePath)
-        val transcriptCache = TranscriptCache(File(filesDir, TRANSCRIPT_CACHE_FILE))
-        context = LocalContext(outbox::appendSyncTurn, transcriptCache::write)
-        try {
-            context.restoreHistory(transcriptCache.read())
-        } catch (e: Exception) {
-            Log.e(TAG, "cached transcript could not be restored", e)
-        }
-        try {
-            val pending = outbox.readAll()
-            if (pending.skipped > 0) {
-                Log.w(TAG, "outbox had ${pending.skipped} torn line(s) during startup")
-            }
-            context.restoreLocal(pending.turns)
-        } catch (e: Exception) {
-            Log.e(TAG, "pending turns could not be restored from outbox", e)
-        }
-        pendingDeletes = PendingDeletes(File(filesDir, PENDING_DELETES_FILE))
+        loadCompanionFiles(companions.activeId(prefs))
         sync = OutboxSync(this)
         // Constructing the engines is cheap; the GGUF itself is only mapped into
         // memory the first time a prompt actually needs it.
@@ -112,6 +110,62 @@ class EternApplication : Application() {
      * way a chat turn does, so the loop runs through the same engine too.
      */
     internal val outreachEngine: GatewayEngine by lazy { GatewayEngine(this) }
+
+    /**
+     * Builds the outbox, transcript cache, local context, and delete queue
+     * rooted at the [id] companion's data directory, and restores that
+     * companion's cached transcript and pending turns into the fresh context.
+     *
+     * The default companion keeps the legacy filesDir-rooted layout, so a
+     * migrated install reads exactly the files it always did.
+     */
+    private fun loadCompanionFiles(id: String) {
+        val dir = companions.dataDir(id)
+        val outbox = Outbox(File(dir, OUTBOX_FILE).absolutePath)
+        val transcriptCache = TranscriptCache(File(dir, TRANSCRIPT_CACHE_FILE))
+        val context = LocalContext(
+            persist = outbox::appendSyncTurn,
+            persistHistory = transcriptCache::write,
+            activeId = id,
+        )
+        try {
+            context.restoreHistory(transcriptCache.read())
+        } catch (e: Exception) {
+            Log.e(TAG, "cached transcript could not be restored for $id", e)
+        }
+        try {
+            val pending = outbox.readAll()
+            if (pending.skipped > 0) {
+                Log.w(TAG, "outbox had ${pending.skipped} torn line(s) for $id during load")
+            }
+            context.restoreLocal(pending.turns)
+        } catch (e: Exception) {
+            Log.e(TAG, "pending turns could not be restored from outbox for $id", e)
+        }
+        this.transcriptCache = transcriptCache
+        this.outbox = outbox
+        this.context = context
+        this.pendingDeletes = PendingDeletes(File(dir, PENDING_DELETES_FILE))
+    }
+
+    /**
+     * Switches the active companion and reloads its context.
+     *
+     * Runs under the same mutex that serialises sync against turns, so no
+     * flush can read the old outbox while the fields swap. Sync itself reads
+     * `context.activeId` and the registry's per-companion directories fresh
+     * each round, so switching also re-points future syncs; nothing here
+     * needs to restart the process.
+     */
+    suspend fun switchCompanion(id: String) {
+        syncMutex.withLock {
+            if (id == context.activeId) return
+            prefs.activeCompanionId = id
+            loadCompanionFiles(id)
+            Log.i(TAG, "switched companion to $id")
+        }
+        _contextChange.value += 1
+    }
 
     /** Called on a successful pair and on cold start when already paired. */
     fun startServices() {
@@ -232,6 +286,7 @@ class EternApplication : Application() {
         // nothing left to protect against.
         runCatching { pendingDeletes.replaceAll(emptyList()) }
         context.clearAll()
+        transcriptCache.write(emptyList())
         remote
     }
 

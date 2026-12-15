@@ -27,6 +27,7 @@ fun CompanionManagerSheet(
     prefs: Prefs,
     registry: CompanionRegistry,
     onCompanionChanged: () -> Unit,
+    onSelect: (String) -> Unit,
 ) {
     var companions by remember { mutableStateOf(registry.list()) }
     var activeId by remember { mutableStateOf(registry.activeId(prefs)) }
@@ -48,8 +49,11 @@ fun CompanionManagerSheet(
                         companion = companion,
                         isActive = companion.id == activeId,
                         onSelect = {
+                            // Persist the choice, then let the caller rebuild
+                            // context (VM switch) so sync follows the companion.
                             registry.setActive(prefs, companion.id)
                             activeId = companion.id
+                            onSelect(companion.id)
                             onDismiss()
                         },
                         onRename = { showRenameForm = companion },

@@ -29,8 +29,22 @@ class OutboxSync(private val app: EternApplication) {
     private val gateway = app.gateway
     private val outbox = app.outbox
     private val pendingDeletes = app.pendingDeletes
-    private val memory = LocalMemoryStore(File(app.filesDir, "memory/MEMORY.md"))
-    private val journal = LocalJournalStore(File(app.filesDir, "Journal"))
+
+    /** Id of the companion this sync round is operating on. */
+    private val activeId: String get() = app.context.activeId
+
+    /**
+     * The active companion's data directory. Resolved per sync round rather
+     * than at construction so a companion switch (which rebuilds [app]'s
+     * context) redirects memory and journal traffic without recreating this
+     * object.
+     */
+    private val dataDir: File get() = app.companions.dataDir(activeId)
+
+    private val memory: LocalMemoryStore
+        get() = LocalMemoryStore(File(dataDir, "memory/MEMORY.md"))
+    private val journal: LocalJournalStore
+        get() = LocalJournalStore(File(dataDir, "Journal"))
 
     /** Serialises flushes so two reconnects can't push the same batch twice. */
     private val mutex = Mutex()
@@ -50,7 +64,11 @@ class OutboxSync(private val app: EternApplication) {
         }
         if (all.turns.isEmpty()) return FlushReport(0, 0, 0, null)
 
-        val request = pushRequestJson(device.deviceId, all.turns)
+        val request = pushRequestJson(
+            device.deviceId,
+            all.turns,
+            activeId.takeIf { it.isNotEmpty() && it != DEFAULT_COMPANION },
+        )
         if (request.truncated) {
             Log.w(TAG, "batch truncated to ${request.count} newest turn(s)")
         }
@@ -92,7 +110,13 @@ class OutboxSync(private val app: EternApplication) {
     ): WindowPull {
         val device = prefs.device ?: return WindowPull.Error("not paired")
 
-        val query = windowQueryString(edgeCtx, responseReserve, overhead, device.deviceId)
+        val query = windowQueryString(
+            edgeCtx,
+            responseReserve,
+            overhead,
+            device.deviceId,
+            if (activeId == DEFAULT_COMPANION) null else activeId,
+        )
 
         val body =
             try {
@@ -316,14 +340,19 @@ class OutboxSync(private val app: EternApplication) {
 
     suspend fun syncPersonality(): PersonalitySyncReport {
         val device = prefs.device ?: return PersonalitySyncReport("not paired")
+        // Each companion reconciles its own personality; the default keeps the
+        // legacy un-namespaced keys so the migration is invisible.
+        val companion = activeId
+        val isDefault = companion == DEFAULT_COMPANION
         return try {
             val response = JSONObject(
                 gateway.post(
                     PATH_PERSONALITY_SYNC,
                     device,
                     JSONObject()
-                        .put("value", prefs.personality)
-                        .put("updated_at", prefs.personalityUpdatedAt)
+                        .put("value", prefs.personalityFor(companion))
+                        .put("updated_at", prefs.personalityUpdatedAtFor(companion))
+                        .put("companion_id", companion)
                         .toString(),
                 ),
             )
@@ -332,7 +361,8 @@ class OutboxSync(private val app: EternApplication) {
             }
             val value = response.getString("value")
             val updatedAt = response.getLong("updated_at")
-            prefs.savePersonality(value, updatedAt)
+            if (isDefault) prefs.savePersonality(value, updatedAt)
+            else prefs.savePersonalityFor(companion, value, updatedAt)
             PersonalitySyncReport()
         } catch (e: Exception) {
             PersonalitySyncReport(describe(e))
@@ -433,6 +463,7 @@ class OutboxSync(private val app: EternApplication) {
 
     companion object {
         private const val TAG = "EternSync"
+        const val DEFAULT_COMPANION = "default"
         const val PATH_PUSH = "/etern/sync/push"
         const val PATH_WINDOW = "/etern/sync/window"
         const val PATH_TRANSCRIPT = "/etern/sync/transcript"

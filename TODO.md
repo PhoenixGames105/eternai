@@ -68,12 +68,17 @@
   dirs under companions/<id>/, default keeps legacy layout), companion
   manager bottom sheet (create/rename/delete; select switches active id),
   Prefs: activeCompanionId, per-companion personality, outreachEnabled
-  toggle + worker gate + settings switch.
-- Next: companion switch must reload LocalContext/transcript/memory views
-  (storage paths currently resolved once in EternApplication onCreate);
-  duplicate full-copy path (memory + chat rewrite with new companion_id);
-  gateway sync endpoints scoped by companion_id; desktop UI; per-companion
-  outreach/image/window settings.
+  toggle + worker gate + settings switch; gateway sync endpoints scoped by
+  companion_id (push/window/turns/transcript/clear/personality; seq spaces
+  per (device, companion); unknown companions auto-registered) with tests;
+  phone switch-reload (EternApplication.loadCompanionFiles + switchCompanion
+  under syncMutex, contextChange StateFlow, ChatViewModel re-collects and
+  swaps personality/transcript); OutreachWorker reads the active companion's
+  personality/memory/transcript.
+- Next: duplicate full-copy path (memory + chat rewrite with new
+  companion_id; desktop registry side); desktop Tauri companion UI;
+  per-companion outreach/image/window settings; gateway memory sync still
+  single-root (MEMORY.md at tool_root).
 
 ### Phase 3 — semantic/vector search (not started)
 - Optional local embedding model for "find memories similar to this feeling"

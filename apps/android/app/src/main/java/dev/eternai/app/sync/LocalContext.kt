@@ -26,6 +26,13 @@ data class ConversationTurn(
 class LocalContext(
     private val persist: (SyncTurnDto) -> Unit,
     private val persistHistory: (List<TurnDto>) -> Unit = {},
+    /**
+     * Which companion this context holds. Read by the sync layer on every
+     * round and set by the app on a companion switch, so it must be volatile;
+     * the switch itself is serialised against sync by the application.
+     */
+    @Volatile
+    var activeId: String = "default",
 ) {
 
     private val lock = Any()

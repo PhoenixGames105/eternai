@@ -415,6 +415,9 @@ impl Default for PersonalitySetting {
 struct PersonalitySyncRequest {
     value: String,
     updated_at: i64,
+    /// Which companion's personality this reconciles; absent means default.
+    #[serde(default)]
+    companion_id: Option<String>,
 }
 
 /// Reconciles an editable, shared personality preference using its local
@@ -450,11 +453,30 @@ async fn sync_personality(
         value,
         updated_at: request.updated_at,
     };
+    // Each companion reconciles against its own meta slot; the default keeps
+    // the historical key so existing installs migrate invisibly.
+    let companion = request
+        .companion_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .unwrap_or(etern_core::DEFAULT_COMPANION_ID)
+        .to_string();
+    let meta_key = if companion == etern_core::DEFAULT_COMPANION_ID {
+        PERSONALITY_META_KEY.to_string()
+    } else {
+        format!("{PERSONALITY_META_KEY}:{companion}")
+    };
+    if companion != etern_core::DEFAULT_COMPANION_ID {
+        if let Err(e) = state.store.ensure_companion(&companion, &companion, None) {
+            tracing::warn!(error = %e, companion, "ensure_companion failed during personality sync");
+        }
+    }
     let store = state.store.clone();
     let canonical = tokio::task::spawn_blocking(move || {
         for _ in 0..8 {
             let stored = store
-                .get_meta(PERSONALITY_META_KEY)
+                .get_meta(&meta_key)
                 .map_err(|e| e.to_string())?;
             let current = match stored.as_deref() {
                 Some(raw) => serde_json::from_str::<PersonalitySetting>(raw)
@@ -468,7 +490,7 @@ async fn sync_personality(
             let encoded = serde_json::to_string(&incoming)
                 .map_err(|e| format!("could not encode personality: {e}"))?;
             if store
-                .compare_and_set_meta(PERSONALITY_META_KEY, stored.as_deref(), &encoded)
+                .compare_and_set_meta(&meta_key, stored.as_deref(), &encoded)
                 .map_err(|e| e.to_string())?
             {
                 return Ok(incoming);
@@ -1053,6 +1075,116 @@ mod tests {
         let text = std::fs::read_to_string(journal_dir.join(&files[0])).unwrap();
         assert!(text.contains("pixel-7"));
         assert!(text.to_lowercase().contains("vet"));
+    }
+
+    fn companion_batch(device: &str, companion: &str, turns: Vec<SyncTurn>) -> Vec<u8> {
+        serde_json::to_vec(&SyncBatch {
+            device_id: device.to_string(),
+            turns,
+            companion_id: Some(companion.to_string()),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn push_scopes_turns_to_a_companion_and_windows_respect_it() {
+        let (state, _) = test_state(None);
+        let push = companion_batch(
+            "pixel-7",
+            "aria",
+            vec![sync_turn(1, "aria likes stargazing")],
+        );
+        let (status, body) = post(app(state.clone()), "/etern/sync/push", None, push).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["accepted"].as_u64(), Some(1));
+
+        let stored = state.store.all_turns().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].companion_id, "aria");
+        assert!(
+            state.store.list_companions().unwrap().iter().any(|c| c.id == "aria"),
+            "an unknown companion must be registered on first sight"
+        );
+
+        let ax = app(state.clone());
+        let (status, body) = get(
+            ax.clone(),
+            "/etern/sync/window?device_id=pixel-7&companion_id=aria",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.to_string().contains("stargazing"),
+            "aria's window must include its own turns: {body}"
+        );
+
+        let (_, body) = get(ax, "/etern/sync/window?device_id=pixel-7", None).await;
+        assert!(
+            !body.to_string().contains("stargazing"),
+            "the default companion must not see another companion's turns"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_seq_sequences_are_per_companion() {
+        let (state, _) = test_state(None);
+        let ax = app(state.clone());
+        // Both companions replay seq 1 from the same device: the sequence
+        // spaces are independent, so neither push should be deduplicated
+        // against the other's seq.
+        let a = companion_batch("pixel-7", "aria", vec![sync_turn(1, "aria turn")]);
+        let b = companion_batch("pixel-7", "boreas", vec![sync_turn(1, "boreas turn")]);
+        let (_, body) = post(ax.clone(), "/etern/sync/push", None, a).await;
+        assert_eq!(body["accepted"].as_u64(), Some(1));
+        let (_, body) = post(ax.clone(), "/etern/sync/push", None, b).await;
+        assert_eq!(body["accepted"].as_u64(), Some(1));
+        assert_eq!(state.store.all_turns().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn personality_sync_is_namespaced_per_companion() {
+        let (state, _) = test_state(None);
+        let ax = app(state.clone());
+        let (_, body) = post(
+            ax.clone(),
+            "/etern/personality/sync",
+            None,
+            serde_json::to_vec(&json!({"value": "default warmth", "updated_at": 10})).unwrap(),
+        )
+        .await;
+        assert_eq!(body["value"].as_str(), Some("default warmth"));
+
+        let (_, body) = post(
+            ax.clone(),
+            "/etern/personality/sync",
+            None,
+            serde_json::to_vec(&json!({"value": "aria sparkle", "updated_at": 10, "companion_id": "aria"})).unwrap(),
+        )
+        .await;
+        assert_eq!(body["value"].as_str(), Some("aria sparkle"));
+
+        // A stale write for aria must not clobber the newer canonical value…
+        let (_, body) = post(
+            ax.clone(),
+            "/etern/personality/sync",
+            None,
+            serde_json::to_vec(&json!({"value": "stale", "updated_at": 5, "companion_id": "aria"})).unwrap(),
+        )
+        .await;
+        assert_eq!(body["value"].as_str(), Some("aria sparkle"));
+        // …and must leave the default companion's personality alone.
+        let (_, body) = post(
+            ax,
+            "/etern/personality/sync",
+            None,
+            serde_json::to_vec(&json!({"value": "default warmth again", "updated_at": 9, "companion_id": "default"})).unwrap(),
+        )
+        .await;
+        assert_eq!(body["value"].as_str(), Some("default warmth"));
+
+        assert!(state.store.get_meta("shared_personality").unwrap().is_some());
+        assert!(state.store.get_meta("shared_personality:aria").unwrap().is_some());
     }
 
     #[tokio::test]
