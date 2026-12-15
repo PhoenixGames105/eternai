@@ -98,6 +98,31 @@ INSERT OR IGNORE INTO companions (id, name, personality, created_ts)
 VALUES ('default', 'Default', NULL, strftime('%s', 'now') * 1000);
 "#;
 
+/// Adds columns that older database files lack.
+///
+/// `CREATE TABLE IF NOT EXISTS` is a no-op on an existing database, so a file
+/// created before a column existed would never gain it — and the companion
+/// indexes in [`SCHEMA`] reference `companion_id`, so open would fail outright.
+/// The check runs before the schema batch; `ALTER TABLE ... ADD COLUMN` cannot
+/// be expressed declaratively.
+fn migrate(conn: &Connection) -> CoreResult<()> {
+    // On a fresh database the table does not exist yet; SCHEMA creates it
+    // with the column, so there is nothing to alter.
+    let has_table = conn
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns'")?
+        .exists([])?;
+    let has_companion = has_table
+        && conn
+            .prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name = 'companion_id'")?
+            .exists([])?;
+    if has_table && !has_companion {
+        conn.execute_batch(
+            "ALTER TABLE turns ADD COLUMN companion_id TEXT NOT NULL DEFAULT 'default';",
+        )?;
+    }
+    Ok(())
+}
+
 pub struct Store {
     conn: std::sync::Arc<Mutex<Connection>>,
 }
@@ -168,6 +193,7 @@ impl JournalKind {
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
         let conn = Connection::open(path)?;
+        migrate(&conn)?;
         conn.execute_batch(SCHEMA)?;
         Ok(Self {
             conn: std::sync::Arc::new(Mutex::new(conn)),
@@ -176,6 +202,7 @@ impl Store {
 
     pub fn open_in_memory() -> CoreResult<Self> {
         let conn = Connection::open_in_memory()?;
+        migrate(&conn)?;
         conn.execute_batch(SCHEMA)?;
         Ok(Self {
             conn: std::sync::Arc::new(Mutex::new(conn)),
@@ -888,6 +915,69 @@ mod tests {
         // The only assistant message is empty, so there is no final text.
         assert_eq!(all[0].final_text(), None);
         assert_eq!(all[0].user_text(), Some("hi"));
+    }
+
+    /// A database file written before companions existed has no
+    /// `companion_id` column, and `CREATE TABLE IF NOT EXISTS` never adds it —
+    /// so `Store::open` must migrate old files instead of failing on the
+    /// companion index in `SCHEMA`.
+    #[test]
+    fn open_migrates_a_pre_companion_database() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("etern.db");
+
+        {
+            // Old shape: turns without companion_id, old two-column index.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE turns (
+                    id        TEXT PRIMARY KEY,
+                    ts        INTEGER NOT NULL,
+                    kind      TEXT NOT NULL,
+                    engine    TEXT NOT NULL DEFAULT '',
+                    model     TEXT NOT NULL DEFAULT '',
+                    device_id TEXT NOT NULL DEFAULT '',
+                    seq       INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE messages (
+                    turn_id      TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+                    ordinal      INTEGER NOT NULL,
+                    role         TEXT NOT NULL,
+                    content      TEXT NOT NULL,
+                    name         TEXT,
+                    tool_calls   TEXT,
+                    tool_call_id TEXT,
+                    PRIMARY KEY (turn_id, ordinal)
+                );
+                CREATE UNIQUE INDEX idx_turns_device_seq
+                    ON turns (device_id, seq) WHERE device_id != '';
+                INSERT INTO turns (id, ts, kind)
+                VALUES ('11111111-1111-1111-1111-111111111111', 1, 'chat');
+                INSERT INTO messages (turn_id, ordinal, role, content)
+                VALUES ('11111111-1111-1111-1111-111111111111', 0, 'user',
+                        'history before companions');
+                "#,
+            )
+            .unwrap();
+        }
+
+        // Must not fail with "no such column: companion_id".
+        let store = Store::open(&path).unwrap();
+
+        // Old rows survive the migration, attributed to the default companion.
+        let t = store
+            .turn_by_id("11111111-1111-1111-1111-111111111111")
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.user_text(), Some("history before companions"));
+        assert_eq!(store.all_turns().unwrap().len(), 1);
+
+        // The rebuilt index keys on (device_id, companion_id, seq), so rows
+        // carrying a companion still insert cleanly after migration.
+        assert!(store
+            .insert_turn(&turn("pixel", 1, "after migration"))
+            .unwrap());
     }
 
     #[test]
