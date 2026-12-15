@@ -2,14 +2,15 @@
 
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::{get, post, put},
+    routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+use crate::auth;
 use crate::AppState;
 use etern_core::store::Companion;
 
@@ -36,21 +37,33 @@ pub struct DuplicateRequest {
     pub copy_chat: bool,
 }
 
+/// Companion management carries someone's memories and journal: every route
+/// takes the usual gateway auth (owner token or a paired device). A paired
+/// phone also needs to read the list (its companion sheet pulls from here), so
+/// reads and writes use [`auth::check_any`].
 async fn list_companions(
     State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if let Err(err) = auth::check_any(&state.cfg, &state.store, &headers) {
+        return err.into();
+    }
     match list_all(&state) {
-        Ok(companions) => (StatusCode::OK, Json(serde_json::to_value(companions).unwrap())),
+        Ok(companions) => (StatusCode::OK, Json(serde_json::to_value(companions).unwrap())).into_response(),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 
 async fn get_companion(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    if let Err(err) = auth::check_any(&state.cfg, &state.store, &headers) {
+        return err.into();
+    }
     match get_one(&state, &id) {
-        Ok(Some(companion)) => (StatusCode::OK, Json(serde_json::to_value(companion).unwrap())),
+        Ok(Some(companion)) => (StatusCode::OK, Json(serde_json::to_value(companion).unwrap())).into_response(),
         Ok(None) => error(StatusCode::NOT_FOUND, format!("companion {id} not found")),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -58,11 +71,15 @@ async fn get_companion(
 
 async fn create_companion(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<CreateRequest>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    if let Err(err) = auth::check_any(&state.cfg, &state.store, &headers) {
+        return err.into();
+    }
     let requested_id = req.id.clone();
     match create(&state, req) {
-        Ok(()) => (StatusCode::CREATED, Json(serde_json::json!({"status": "ok"}))),
+        Ok(()) => (StatusCode::CREATED, Json(serde_json::json!({"status": "ok"}))).into_response(),
         Err(e) if e.to_string().contains("UNIQUE") => {
             error(StatusCode::CONFLICT, format!("companion {requested_id} already exists"))
         }
@@ -72,11 +89,15 @@ async fn create_companion(
 
 async fn update_companion(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<UpdateRequest>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    if let Err(err) = auth::check_any(&state.cfg, &state.store, &headers) {
+        return err.into();
+    }
     match update(&state, &id, req) {
-        Ok(true) => (StatusCode::OK, Json(serde_json::json!({"status": "ok"}))),
+        Ok(true) => (StatusCode::OK, Json(serde_json::json!({"status": "ok"}))).into_response(),
         Ok(false) => error(StatusCode::NOT_FOUND, format!("companion {id} not found")),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -84,13 +105,18 @@ async fn update_companion(
 
 async fn delete_companion(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    if let Err(err) = auth::check_any(&state.cfg, &state.store, &headers) {
+        return err.into();
+    }
     match delete(&state, &id) {
         Ok(turns) => (
             StatusCode::OK,
             Json(serde_json::json!({"status": "ok", "turns_deleted": turns})),
-        ),
+        )
+            .into_response(),
         Err(e) if e.to_string().contains("default companion") => {
             error(StatusCode::FORBIDDEN, "cannot delete the default companion".to_string())
         }
@@ -100,12 +126,16 @@ async fn delete_companion(
 
 async fn duplicate_companion(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<DuplicateRequest>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    if let Err(err) = auth::check_any(&state.cfg, &state.store, &headers) {
+        return err.into();
+    }
     let requested_id = req.new_id.clone();
     match duplicate(&state, &id, req) {
-        Ok(()) => (StatusCode::CREATED, Json(serde_json::json!({"status": "ok"}))),
+        Ok(()) => (StatusCode::CREATED, Json(serde_json::json!({"status": "ok"}))).into_response(),
         Err(e) if e.to_string().contains("not found") => {
             error(StatusCode::NOT_FOUND, format!("source companion {id} not found"))
         }
@@ -123,8 +153,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/etern/companions/{id}/duplicate", post(duplicate_companion))
 }
 
-fn error(status: StatusCode, msg: String) -> (StatusCode, Json<serde_json::Value>) {
-    (status, Json(serde_json::json!({"error": msg})))
+fn error(status: StatusCode, msg: String) -> axum::response::Response {
+    (status, Json(serde_json::json!({"error": msg}))).into_response()
 }
 
 fn list_all(state: &Arc<AppState>) -> Result<Vec<Companion>, Box<dyn std::error::Error + Send + Sync>> {
@@ -172,21 +202,211 @@ fn duplicate(
     let now = chrono::Utc::now().timestamp_millis();
     state.store.register_companion(&req.new_id, &req.new_name, source.personality.as_deref(), now)?;
 
-    // 3. Copy chat history if requested.
+    // 3. Copy chat history if requested. Turns keep their timestamps, device,
+    // and sequence, but get fresh ids under the new companion: the old ids
+    // stay bound to the source (a phone replaying them must not land here),
+    // and sequence uniqueness is per (device, companion), so the copies cannot
+    // collide with anything either companion already has.
     if req.copy_chat {
         let turns = state.store.latest_conversation_turns_for_companion(10_000, source_id)?;
-        // Insert into the new companion. We cannot use the same turn IDs, so we
-        // skip duplicates and let the gateway assign new IDs on the phone side.
-        // For now, we leave chat copying as a future enhancement — the user can
-        // start with fresh memory and re-establish context organically.
+        for turn in turns {
+            let copy = etern_core::Turn {
+                id: etern_core::TurnId::now_v7(),
+                ts: turn.ts,
+                kind: turn.kind,
+                engine: turn.engine,
+                model: turn.model,
+                device_id: turn.device_id,
+                seq: turn.seq,
+                companion_id: req.new_id.clone(),
+                messages: turn.messages,
+            };
+            state.store.insert_turn(&copy)?;
+        }
     }
 
-    // 4. Copy memory if requested.
+    // 4. Copy memory if requested. Memory lives at `<root>/memory/MEMORY.md`;
+    // per-companion roots are resolved by memory_api::memory_root. A missing
+    // source file is not an error: there was nothing to copy.
     if req.copy_memory {
-        // Per-companion memory paths: memory/{companion_id}/MEMORY.md
-        // The sandbox root is configured once at startup; for now we skip this
-        // and rely on the memory API to be companion-aware in a follow-up.
+        let source_root = crate::memory_api::memory_root(&state.cfg.tool_root, Some(source_id));
+        let source_file = etern_core::MemoryStore::new(&source_root)?.read()?;
+        if !source_file.trim().is_empty() {
+            let target_root = crate::memory_api::memory_root(&state.cfg.tool_root, Some(&req.new_id));
+            let store = etern_core::MemoryStore::new(&target_root)?;
+            store.consolidate(&source_file, now)?;
+        }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::GatewayConfig;
+    use axum::body::Body;
+    use axum::http::Request;
+    use etern_core::{EngineKind, Journal, Message, Turn, TurnId, TurnKind};
+    use serde_json::Value;
+    use std::path::PathBuf;
+    use tower::ServiceExt;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("etern-companions-{}-{}-{}", tag, std::process::id(), n));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn state(token: Option<&str>, root: &std::path::Path) -> Arc<AppState> {
+        let cfg = GatewayConfig {
+            token: token.map(str::to_string),
+            tool_root: root.to_path_buf(),
+            engine_base: "http://127.0.0.1:9".into(),
+            ..GatewayConfig::default()
+        };
+        let sandbox = etern_core::Sandbox::desktop(root).expect("sandbox");
+        let tools = Arc::new(
+            etern_core::ToolRuntime::new(
+                etern_core::DeviceProfile::Desktop,
+                sandbox,
+                Arc::new(etern_core::UnavailableSearcher),
+            )
+            .expect("tools"),
+        );
+        Arc::new(AppState {
+            engine: crate::engine::Engine::new(&cfg),
+            health: Arc::new(crate::health::Health::new(cfg.load_grace, 1)),
+            props: crate::props::PropsCache::new(cfg.props_ttl),
+            status: std::sync::RwLock::new(crate::props::EngineStatus::default()),
+            store: etern_core::Store::open_in_memory().expect("store"),
+            journal: Arc::new(
+                Journal::new(root.join("journal"), etern_core::Store::open_in_memory().expect("store"))
+                    .expect("journal"),
+            ),
+            tools,
+            image_settings: crate::image_settings::ImageSettingsStore::open(root)
+                .expect("image settings"),
+            tls_pin: None,
+            lan_ip: None,
+            tailscale_ip: None,
+            cfg,
+        })
+    }
+
+    async fn post(app: axum::Router, uri: &str, body: Value) -> (StatusCode, Value) {
+        let resp = app
+            .oneshot(
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1_000_000).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    fn seed_companion(state: &Arc<AppState>, id: &str) {
+        let now = chrono::Utc::now().timestamp_millis();
+        state.store.register_companion(id, id, None, now).unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_copies_chat_turns_under_the_new_companion() {
+        let dir = temp_dir("dup-chat");
+        let state = state(None, &dir);
+        seed_companion(&state, "old");
+
+        let source = Turn {
+            id: TurnId::now_v7(),
+            ts: 1_737_000_000_000,
+            kind: TurnKind::Chat,
+            engine: EngineKind::Llama,
+            model: "big".into(),
+            device_id: "desktop".into(),
+            seq: 1,
+            companion_id: "old".into(),
+            messages: vec![Message::user("the ferry leaves at noon")],
+        };
+        state.store.insert_turn(&source).unwrap();
+
+        let (status, _) = post(
+            crate::companions_api::routes().with_state(state.clone()),
+            "/etern/companions/old/duplicate",
+            serde_json::json!({
+                "new_id": "new", "new_name": "New", "copy_memory": false, "copy_chat": true
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let all = state.store.all_turns().unwrap();
+        assert_eq!(all.len(), 2, "the copy plus the original");
+        let copy = all.iter().find(|t| t.id != source.id).expect("a copied turn");
+        assert_eq!(copy.companion_id, "new");
+        assert_eq!(copy.ts, source.ts);
+        assert_eq!(copy.messages, source.messages);
+        assert_eq!(copy.kind, TurnKind::Chat);
+
+        // The source companion's own window is untouched.
+        let old = state.store.latest_conversation_turns_for_companion(10, "old").unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].id, source.id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn duplicate_copies_memory_without_touching_default() {
+        let dir = temp_dir("dup-memory");
+        let state = state(None, &dir);
+        seed_companion(&state, "old");
+
+        let old_root = crate::memory_api::memory_root(&state.cfg.tool_root, Some("old"));
+        etern_core::MemoryStore::new(&old_root)
+            .unwrap()
+            .consolidate("- the old ferry fact\n", chrono::Utc::now().timestamp_millis())
+            .unwrap();
+
+        let (status, _) = post(
+            crate::companions_api::routes().with_state(state.clone()),
+            "/etern/companions/old/duplicate",
+            serde_json::json!({
+                "new_id": "new", "new_name": "New", "copy_memory": true, "copy_chat": false
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let new_root = crate::memory_api::memory_root(&state.cfg.tool_root, Some("new"));
+        let copied = etern_core::MemoryStore::new(&new_root).unwrap().read().unwrap();
+        assert_eq!(copied, "- the old ferry fact\n");
+
+        // The default companion's memory (the shared legacy file) is untouched.
+        let default_root = crate::memory_api::memory_root(&state.cfg.tool_root, None);
+        let default_memory = etern_core::MemoryStore::new(&default_root).unwrap().read().unwrap();
+        assert_eq!(default_memory, "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn endpoints_require_the_owner_token() {
+        let dir = temp_dir("dup-auth");
+        let state = state(Some("s3cret"), &dir);
+        let (status, _) = post(
+            crate::companions_api::routes().with_state(state.clone()),
+            "/etern/companions",
+            serde_json::json!({"id": "nope", "name": "Nope"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

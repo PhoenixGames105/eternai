@@ -31,7 +31,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
-use etern_core::{CoreError, Journal, MemoryStore, PushAck, SyncBatch, Turn, TurnKind, MAX_SYNC_BATCH};
+use etern_core::{CoreError, Journal, MemoryStore, PushAck, SyncBatch, Turn, MAX_SYNC_BATCH};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -351,10 +351,14 @@ async fn window_endpoint(
 #[derive(Debug, Deserialize)]
 struct MemorySyncRequest {
     content: String,
+    /// Which companion's memory this merges; absent means default.
+    #[serde(default)]
+    companion_id: Option<String>,
 }
 
 /// Merges a device's append-only memory into the desktop's canonical memory and
-/// returns the union for the device to install locally.
+/// returns the union for the device to install locally. Each companion merges
+/// into its own canonical file; the default keeps the historical location.
 async fn sync_memory(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -375,7 +379,13 @@ async fn sync_memory(
         );
     }
 
-    let root = state.cfg.tool_root.clone();
+    let companion = crate::memory_api::companion_or_default(request.companion_id.as_deref());
+    if companion != etern_core::DEFAULT_COMPANION_ID {
+        if let Err(e) = state.store.ensure_companion(&companion, &companion, None) {
+            tracing::warn!(error = %e, companion, "ensure_companion failed during memory sync");
+        }
+    }
+    let root = crate::memory_api::memory_root(&state.cfg.tool_root, Some(&companion));
     let merged = tokio::task::spawn_blocking(move || {
         MemoryStore::new(&root)?.merge(&request.content)
     })
@@ -727,7 +737,7 @@ mod tests {
     use axum::http::Request;
     use etern_core::{
         DeviceProfile, EngineKind, JournalKind, Message, Sandbox, Store, SyncTurn, ToolRuntime,
-        TurnId, UnavailableSearcher,
+        TurnId, TurnKind, UnavailableSearcher,
     };
     use serde_json::Value;
     use std::path::{Path, PathBuf};
@@ -1075,6 +1085,28 @@ mod tests {
         let text = std::fs::read_to_string(journal_dir.join(&files[0])).unwrap();
         assert!(text.contains("pixel-7"));
         assert!(text.to_lowercase().contains("vet"));
+    }
+
+    #[tokio::test]
+    async fn memory_sync_merges_into_the_companions_own_file() {
+        let (state, _) = test_state(Some("owner"));
+        let body = serde_json::to_vec(&json!({"content": "- aria fact\n", "companion_id": "aria"})).unwrap();
+        let (status, resp) = post(app(state.clone()), "/etern/memory/sync", Some("owner"), body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(resp["content"].as_str(), Some("- aria fact\n"));
+
+        let aria_file = state
+            .cfg
+            .tool_root
+            .join("companions")
+            .join("aria")
+            .join("memory")
+            .join("MEMORY.md");
+        assert_eq!(std::fs::read_to_string(&aria_file).unwrap().trim(), "- aria fact");
+        assert!(
+            !state.cfg.tool_root.join("memory").join("MEMORY.md").exists(),
+            "the default companion's memory must not receive companion facts"
+        );
     }
 
     fn companion_batch(device: &str, companion: &str, turns: Vec<SyncTurn>) -> Vec<u8> {

@@ -303,7 +303,7 @@ class OutboxSync(private val app: EternApplication) {
                 gateway.post(
                     PATH_MEMORY_SYNC,
                     device,
-                    JSONObject().put("content", local).toString(),
+                    JSONObject().put("content", local).put("companion_id", activeId).toString(),
                 ),
             )
             if (!response.has("content")) {

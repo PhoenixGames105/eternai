@@ -186,12 +186,17 @@ class GatewayClient(private val prefs: Prefs) {
 
     // -- memory editor ---------------------------------------------------------
 
-    /** `MEMORY.md` and its token count. */
-    fun getMemory(device: DeviceIdentity): String = get("/etern/memory", device)
+    /** `MEMORY.md` and its token count for one companion. */
+    fun getMemory(device: DeviceIdentity, companionId: String): String =
+        get("/etern/memory?companion_id=" + java.net.URLEncoder.encode(companionId, "UTF-8"), device)
 
-    /** Rewrites `MEMORY.md`; the gateway backs the previous version up. */
-    fun putMemory(device: DeviceIdentity, content: String): String =
-        put("/etern/memory", device, JSONObject().put("content", content).toString())
+    /** Rewrites a companion's `MEMORY.md`; the gateway backs the previous version up. */
+    fun putMemory(device: DeviceIdentity, content: String, companionId: String): String =
+        put(
+            "/etern/memory",
+            device,
+            JSONObject().put("content", content).put("companion_id", companionId).toString(),
+        )
 
     // -- journal browsing ------------------------------------------------------
 

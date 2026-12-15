@@ -6,9 +6,10 @@
 //! for a human edit: the previous file is backed up as a dated `.md.bak`
 //! before the new text lands.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -19,19 +20,59 @@ use crate::auth;
 use crate::AppState;
 use etern_core::{CoreError, MemoryStore};
 
+/// Query for `GET /etern/memory`: which companion's memory to read.
+#[derive(Debug, Deserialize)]
+pub struct MemoryQuery {
+    /// Defaults to the default companion (the historical layout).
+    #[serde(default)]
+    pub companion_id: Option<String>,
+}
+
+/// Resolves the memory root for a companion — the directory [`MemoryStore`]
+/// hangs `memory/MEMORY.md` off. The default companion keeps the historical
+/// `tool_root` layout so existing installs migrate invisibly; other
+/// companions live under `tool_root/companions/<id>/`.
+pub fn memory_root(tool_root: &Path, companion_id: Option<&str>) -> PathBuf {
+    let id = companion_id
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .unwrap_or(etern_core::DEFAULT_COMPANION_ID);
+    if id == etern_core::DEFAULT_COMPANION_ID {
+        tool_root.to_path_buf()
+    } else {
+        tool_root.join("companions").join(id)
+    }
+}
+
+/// Normalises a request's companion hint to a non-empty id.
+pub fn companion_or_default(companion_id: Option<&str>) -> String {
+    companion_id
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .unwrap_or(etern_core::DEFAULT_COMPANION_ID)
+        .to_string()
+}
+
 /// Body of `PUT /etern/memory`.
 #[derive(Debug, Deserialize)]
 struct MemoryWriteRequest {
     content: String,
+    /// Which companion's memory to rewrite; absent means default.
+    #[serde(default)]
+    companion_id: Option<String>,
 }
 
 /// Returns `memory/MEMORY.md` and its token count.
-async fn read(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn read(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<MemoryQuery>,
+) -> Response {
     if let Err(err) = auth::check_any(&state.cfg, &state.store, &headers) {
         return err.into();
     }
 
-    let root = state.cfg.tool_root.clone();
+    let root = memory_root(&state.cfg.tool_root, q.companion_id.as_deref());
     let read = tokio::task::spawn_blocking(move || {
         let store = MemoryStore::new(&root)?;
         Ok::<_, CoreError>((store.read()?, store.token_count()?))
@@ -80,7 +121,11 @@ async fn write(
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
 
-    let root = state.cfg.tool_root.clone();
+    let companion = companion_or_default(request.companion_id.as_deref());
+    if companion != etern_core::DEFAULT_COMPANION_ID {
+        state.store.ensure_companion(&companion, &companion, None).ok();
+    }
+    let root = memory_root(&state.cfg.tool_root, Some(&companion));
     let content = request.content;
     let result = tokio::task::spawn_blocking(move || {
         let store = MemoryStore::new(&root)?;
@@ -256,6 +301,43 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn companion_memory_is_isolated_from_default() {
+        let dir = temp_dir("companion");
+        let root = dir.join("root");
+        let state = state_with_root(None, &dir, &root);
+
+        let req = Request::put("/etern/memory")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"content": "- aria fact\n", "companion_id": "aria"}).to_string(),
+            ))
+            .unwrap();
+        let (status, body) = body_of(app_with(state.clone()).oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {body}");
+
+        // The companion's file lives under its own root; default is untouched.
+        let aria_root = memory_root(&state.cfg.tool_root, Some("aria"));
+        let aria_file = aria_root.join("memory").join("MEMORY.md");
+        assert_eq!(std::fs::read_to_string(&aria_file).unwrap(), "- aria fact\n");
+        let default_file = state.cfg.tool_root.join("memory").join("MEMORY.md");
+        assert!(!default_file.exists(), "default memory must not receive companion facts");
+
+        // Reads resolve the same way, defaulting to the historical file.
+        let (status, body) = get_query(app_with(state.clone()), "/etern/memory?companion_id=aria").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["content"], "- aria fact\n");
+        let (status, body) = get_query(app_with(state), "/etern/memory").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["content"], "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn get_query(app: axum::Router, uri: &str) -> (StatusCode, Value) {
+        body_of(app.oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap()).await
     }
 
     #[tokio::test]

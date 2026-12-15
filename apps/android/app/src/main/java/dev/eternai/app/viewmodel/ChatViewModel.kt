@@ -1301,7 +1301,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val device = prefs.device ?: return
         _ui.update { it.copy(memoryLoading = true) }
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { eternApp.gateway.getMemory(device) }
+            runCatching { eternApp.gateway.getMemory(device, localContext.activeId) }
                 .onSuccess {
                     val obj = org.json.JSONObject(it)
                     memoryDraft = obj.optString("content")
@@ -1325,7 +1325,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val device = prefs.device ?: return
         _ui.update { it.copy(memorySaving = true) }
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { eternApp.gateway.putMemory(device, content) }
+            runCatching { eternApp.gateway.putMemory(device, content, localContext.activeId) }
                 .onSuccess {
                     val obj = org.json.JSONObject(it)
                     val saved = obj.optString("content")

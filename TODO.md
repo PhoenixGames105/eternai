@@ -74,11 +74,16 @@
   phone switch-reload (EternApplication.loadCompanionFiles + switchCompanion
   under syncMutex, contextChange StateFlow, ChatViewModel re-collects and
   swaps personality/transcript); OutreachWorker reads the active companion's
-  personality/memory/transcript.
-- Next: duplicate full-copy path (memory + chat rewrite with new
-  companion_id; desktop registry side); desktop Tauri companion UI;
-  per-companion outreach/image/window settings; gateway memory sync still
-  single-root (MEMORY.md at tool_root).
+  personality/memory/transcript; gateway duplicate now full-copies (turns
+  re-inserted under the new companion_id with fresh ids; MEMORY.md copied via
+  per-companion roots); gateway memory (read/write/sync/edit) is
+  companion-scoped — default keeps the legacy `tool_root/memory/MEMORY.md`,
+  others live at `tool_root/companions/<id>/memory/MEMORY.md`; phone memory
+  sync + memory editor pass the active companion; companions API gained the
+  auth checks it was missing.
+- Next: desktop Tauri companion UI (+ per-companion memory editor wiring);
+  desktop-side tool root per companion (remember/recall targets);
+  per-companion outreach/image settings; rebuild binaries; release.
 
 ### Phase 3 — semantic/vector search (not started)
 - Optional local embedding model for "find memories similar to this feeling"

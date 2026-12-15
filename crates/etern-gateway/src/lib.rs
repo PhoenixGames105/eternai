@@ -44,7 +44,7 @@ mod imagegen;
 mod image_settings;
 mod journal;
 mod journal_api;
-mod memory_api;
+pub mod memory_api;
 mod props;
 mod proxy;
 mod pairing_api;
