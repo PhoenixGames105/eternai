@@ -14,6 +14,30 @@ interface Conn {
 const CONN_KEY = "eternai.conn";
 const PERSONALITY_KEY = "eternai.personality";
 const THINKING_KEY = "eternai.thinking";
+const COMPANION_KEY = "eternai.activeCompanion";
+const DEFAULT_COMPANION_ID = "default";
+
+interface CompanionRow {
+  id: string;
+  name: string;
+}
+
+let companions: CompanionRow[] = [];
+let activeCompanionId =
+  localStorage.getItem(COMPANION_KEY) || DEFAULT_COMPANION_ID;
+
+/** The companion argument for every scoped invoke; "default" is the fallback. */
+function companionArg(): string {
+  return activeCompanionId || DEFAULT_COMPANION_ID;
+}
+
+/** Each companion keeps its own personality cache; the default one uses the
+ * legacy key so an existing install carries over untouched. */
+function personalityStorageKey(id: string): string {
+  return id && id !== DEFAULT_COMPANION_ID
+    ? `${PERSONALITY_KEY}.${id}`
+    : PERSONALITY_KEY;
+}
 
 interface ImageGenerationSettings {
   model_decides: boolean;
@@ -91,7 +115,7 @@ function saveThinking() {
 
 function loadPersonality(): PersonalitySetting {
   try {
-    const raw = localStorage.getItem(PERSONALITY_KEY);
+    const raw = localStorage.getItem(personalityStorageKey(activeCompanionId));
     if (raw) {
       const saved = JSON.parse(raw) as Partial<PersonalitySetting>;
       return {
@@ -107,7 +131,10 @@ function loadPersonality(): PersonalitySetting {
 
 function savePersonalityLocally(setting: PersonalitySetting) {
   personality = setting;
-  localStorage.setItem(PERSONALITY_KEY, JSON.stringify(setting));
+  localStorage.setItem(
+    personalityStorageKey(activeCompanionId),
+    JSON.stringify(setting),
+  );
 }
 
 async function syncPersonality(): Promise<PersonalitySetting> {
@@ -115,6 +142,7 @@ async function syncPersonality(): Promise<PersonalitySetting> {
     conn,
     value: personality.value,
     updatedAt: personality.updated_at,
+    companion: companionArg(),
   })) as PersonalitySetting;
   if (typeof canonical.value !== "string" || !Number.isSafeInteger(canonical.updated_at)) {
     throw new Error("gateway returned an invalid personality setting");
@@ -692,6 +720,7 @@ async function sendChat(text: string) {
         personality: activePersonality,
         thinking: thinking.mode === "" ? null : thinking.mode === "on",
         reasoning_effort: thinking.mode === "off" ? null : thinking.effort || null,
+        companion: companionArg(),
       },
     });
     done();
@@ -769,7 +798,10 @@ async function refreshChatHistory() {
   if (streaming || sending || refreshingHistory || !conn.base) return;
   refreshingHistory = true;
   try {
-    const response = (await invoke("chat_history", { conn })) as { turns: StoredTurn[] };
+    const response = (await invoke("chat_history", {
+      conn,
+      companion: companionArg(),
+    })) as { turns: StoredTurn[] };
     const turns = response.turns ?? [];
     const snapshot = JSON.stringify(turns);
     if (snapshot !== lastHistorySnapshot) {
@@ -809,7 +841,7 @@ chatForm.addEventListener("submit", (e) => {
   sendChat(message);
 });
 
-void refreshChatHistory();
+void initCompanions();
 setInterval(refreshChatHistory, 3000);
 
 // Non-fatal warnings from the shell (e.g. a reply that streamed fine but could
@@ -986,7 +1018,10 @@ async function refreshMemory() {
   setMemoryStatus.className = "status";
   setMemoryStatus.textContent = "Loading memory…";
   try {
-    const res = (await invoke("memory_get", { conn })) as {
+    const res = (await invoke("memory_get", {
+      conn,
+      companion: companionArg(),
+    })) as {
       content?: string;
       tokens?: number;
     };
@@ -1006,7 +1041,11 @@ document.getElementById("set-memory-save")!.addEventListener("click", async () =
   setMemoryStatus.className = "status";
   setMemoryStatus.textContent = "Saving…";
   try {
-    const res = (await invoke("memory_set", { conn, content: setMemory.value })) as {
+    const res = (await invoke("memory_set", {
+      conn,
+      content: setMemory.value,
+      companion: companionArg(),
+    })) as {
       tokens?: number;
       backup?: string;
     };
@@ -1345,3 +1384,271 @@ document.getElementById("history-clear")!.addEventListener("click", async () => 
     setClearStatus("err", String(err));
   }
 });
+
+// ---------------------------------------------------------------------------
+// Companions: selector, switching, and management
+// ---------------------------------------------------------------------------
+
+const companionSelect = document.getElementById(
+  "companion-select",
+) as HTMLSelectElement;
+const companionAdminList = document.getElementById(
+  "companion-admin-list",
+) as HTMLUListElement;
+const companionStatus = document.getElementById("companion-status")!;
+const companionNewId = document.getElementById(
+  "companion-new-id",
+) as HTMLInputElement;
+const companionNewName = document.getElementById(
+  "companion-new-name",
+) as HTMLInputElement;
+
+function setCompanionStatus(kind: "ok" | "err" | "", text: string) {
+  companionStatus.className = kind ? `status ${kind}` : "status";
+  companionStatus.textContent = text;
+}
+
+async function loadCompanions(): Promise<CompanionRow[]> {
+  try {
+    const res = (await invoke("companions_list", { conn })) as CompanionRow[];
+    companions = Array.isArray(res) ? res : [];
+  } catch {
+    // A gateway that has not been contacted yet (or an older one) simply has
+    // no list to show; the default companion still works unlisted.
+    companions = [];
+  }
+  if (!companions.some((c) => c.id === activeCompanionId)) {
+    activeCompanionId = DEFAULT_COMPANION_ID;
+    localStorage.setItem(COMPANION_KEY, activeCompanionId);
+  }
+  renderCompanionSelect();
+  renderCompanionAdmin();
+  return companions;
+}
+
+function renderCompanionSelect() {
+  companionSelect.replaceChildren();
+  for (const c of companions) {
+    const opt = document.createElement("option");
+    opt.value = c.id;
+    opt.textContent = c.name;
+    companionSelect.appendChild(opt);
+  }
+  companionSelect.value = activeCompanionId;
+}
+
+function renderCompanionAdmin() {
+  companionAdminList.replaceChildren();
+  for (const c of companions) {
+    const row = document.createElement("li");
+
+    const label = document.createElement("span");
+    label.textContent =
+      c.id === DEFAULT_COMPANION_ID ? `${c.name} (default)` : c.name;
+    row.appendChild(label);
+
+    const actions = document.createElement("span");
+    actions.className = "row";
+
+    const rename = document.createElement("button");
+    rename.textContent = "Rename";
+    rename.className = "ghost";
+    rename.addEventListener("click", () => startRename(c, row, label));
+
+    actions.appendChild(rename);
+
+    if (c.id !== DEFAULT_COMPANION_ID) {
+      const duplicate = document.createElement("button");
+      duplicate.textContent = "Duplicate";
+      duplicate.className = "ghost";
+      duplicate.addEventListener("click", () => startDuplicate(c));
+      actions.appendChild(duplicate);
+
+      const del = document.createElement("button");
+      del.textContent = "Delete";
+      del.className = "ghost";
+      del.addEventListener("click", () => deleteCompanion(c));
+      actions.appendChild(del);
+    }
+
+    row.appendChild(actions);
+    companionAdminList.appendChild(row);
+  }
+}
+
+function startRename(
+  c: CompanionRow,
+  row: HTMLLIElement,
+  label: HTMLSpanElement,
+) {
+  const input = document.createElement("input");
+  input.type = "text";
+  input.value = c.name;
+  const save = document.createElement("button");
+  save.textContent = "Save";
+  row.replaceChildren(label, input, save);
+  const commit = async () => {
+    const name = input.value.trim();
+    if (!name || name === c.name) {
+      renderCompanionAdmin();
+      return;
+    }
+    try {
+      await invoke("companions_rename", { conn, id: c.id, name });
+      setCompanionStatus("ok", `Renamed to ${name}.`);
+      await loadCompanions();
+    } catch (err) {
+      setCompanionStatus("err", String(err));
+      renderCompanionAdmin();
+    }
+  };
+  save.addEventListener("click", commit);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") commit();
+  });
+  input.focus();
+}
+
+function startDuplicate(c: CompanionRow) {
+  const existing = companionAdminList.querySelector(
+    ".companion-duplicate-form",
+  );
+  if (existing) existing.remove();
+
+  const row = document.createElement("li");
+  row.className = "row companion-duplicate-form";
+
+  const newId = document.createElement("input");
+  newId.type = "text";
+  newId.placeholder = "new id (a-z, 0-9, -)";
+  newId.spellcheck = false;
+
+  const newName = document.createElement("input");
+  newName.type = "text";
+  newName.placeholder = `Copy of ${c.name}`;
+
+  const copyChat = document.createElement("label");
+  const copyChatBox = document.createElement("input");
+  copyChatBox.type = "checkbox";
+  copyChatBox.checked = true;
+  copyChat.appendChild(copyChatBox);
+  copyChat.append(" chat");
+
+  const copyMemory = document.createElement("label");
+  const copyMemoryBox = document.createElement("input");
+  copyMemoryBox.type = "checkbox";
+  copyMemoryBox.checked = true;
+  copyMemory.appendChild(copyMemoryBox);
+  copyMemory.append(" memory");
+
+  const go = document.createElement("button");
+  go.textContent = "Duplicate";
+  go.addEventListener("click", async () => {
+    const id = newId.value.trim();
+    const name = newName.value.trim() || `Copy of ${c.name}`;
+    if (!/^[a-z0-9-]{1,64}$/.test(id)) {
+      setCompanionStatus("err", "New id must be lowercase letters, digits, or dashes.");
+      return;
+    }
+    try {
+      await invoke("companions_duplicate", {
+        conn,
+        id: c.id,
+        newId: id,
+        newName: name,
+        copyMemory: copyMemoryBox.checked,
+        copyChat: copyChatBox.checked,
+      });
+      setCompanionStatus("ok", `Duplicated ${c.name} as ${name}.`);
+      companionNewId.value = "";
+      companionNewName.value = "";
+      await loadCompanions();
+    } catch (err) {
+      setCompanionStatus("err", String(err));
+    }
+  });
+
+  row.append(newId, newName, copyChat, copyMemory, go);
+  companionAdminList.appendChild(row);
+  newId.focus();
+}
+
+let deleteArmId = "";
+
+async function deleteCompanion(c: CompanionRow) {
+  // No native dialogs in the webview, so the first press only arms the delete
+  // and the second one performs it.
+  if (!c.id || c.id === DEFAULT_COMPANION_ID) return;
+  if (deleteArmId !== c.id) {
+    deleteArmId = c.id;
+    setCompanionStatus("", `Press Delete again to remove ${c.name} and its history.`);
+    return;
+  }
+  deleteArmId = "";
+  try {
+    const res = (await invoke("companions_delete", { conn, id: c.id })) as {
+      turns_deleted?: number;
+    };
+    setCompanionStatus("ok", `Deleted ${c.name} (${res.turns_deleted ?? 0} turns).`);
+    if (activeCompanionId === c.id) {
+      activeCompanionId = DEFAULT_COMPANION_ID;
+      localStorage.setItem(COMPANION_KEY, activeCompanionId);
+      await applyCompanionSwitch(DEFAULT_COMPANION_ID);
+    }
+    await loadCompanions();
+  } catch (err) {
+    setCompanionStatus("err", String(err));
+  }
+}
+/** Reloads every companion-scoped surface after the active companion changed. */
+async function applyCompanionSwitch(id: string) {
+  companionSelect.value = id;
+  personality = loadPersonality();
+  setPersonality.value = personality.value;
+  // Reset the chat view; refreshChatHistory repaints it from this companion's
+  // stored turns. Clearing the snapshot forces the repaint even when both
+  // companions happen to hold the same (empty) transcript.
+  history.length = 0;
+  chatLog.replaceChildren();
+  lastHistorySnapshot = null;
+  historySyncError = "";
+  // Skipped while a turn is in flight, which is fine: send() re-calls
+  // refreshChatHistory when the turn ends and the cleared snapshot by then
+  // forces the repaint.
+  void refreshChatHistory();
+  void refreshMemory();
+  void refreshPersonalityFromGateway();
+}
+
+companionSelect.addEventListener("change", async () => {
+  await applyCompanionSwitch(companionSelect.value);
+});
+
+document.getElementById("companion-create")!.addEventListener("click", async () => {
+  const id = companionNewId.value.trim();
+  const name = companionNewName.value.trim() || id;
+  if (!/^[a-z0-9-]{1,64}$/.test(id)) {
+    setCompanionStatus("err", "Id must be lowercase letters, digits, or dashes.");
+    return;
+  }
+  try {
+    await invoke("companions_create", { conn, id, name });
+    setCompanionStatus("ok", `Created ${name}.`);
+    companionNewId.value = "";
+    companionNewName.value = "";
+    await loadCompanions();
+    await applyCompanionSwitch(id);
+  } catch (err) {
+    setCompanionStatus("err", String(err));
+  }
+});
+
+/** Boot: load the list, then pull this companion's history, personality, and
+ * memory. The gateway may be slow to answer at process start, so a failure
+ * here is silent — the 3-second poll and the Settings tab retry. */
+async function initCompanions() {
+  await loadCompanions();
+  void refreshChatHistory();
+  void refreshPersonalityFromGateway();
+  void refreshMemory();
+}

@@ -88,6 +88,11 @@ pub struct ChatRequest {
     /// `reasoning_effort`. Ignored when `thinking` is `Some(false)`.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// The companion this turn belongs to; recorded on the stored turn so the
+    /// transcript, journal, and phone sync all stay scoped. `None` means the
+    /// default companion.
+    #[serde(default)]
+    pub companion: Option<String>,
 }
 
 /// Validates a reasoning-effort label against what the Qwen-family templates
@@ -226,10 +231,19 @@ async fn image_settings_set(conn: Conn, settings: Value) -> Result<Value, String
 }
 
 #[tauri::command]
-async fn personality_sync(conn: Conn, value: String, updated_at: i64) -> Result<Value, String> {
+async fn personality_sync(
+    conn: Conn,
+    value: String,
+    updated_at: i64,
+    companion: Option<String>,
+) -> Result<Value, String> {
+    let mut body = json!({ "value": value, "updated_at": updated_at });
+    if let Some(c) = companion.filter(|c| !c.trim().is_empty()) {
+        body["companion_id"] = json!(c);
+    }
     let response = conn
         .request(reqwest::Method::POST, "/etern/personality/sync")
-        .json(&json!({ "value": value, "updated_at": updated_at }))
+        .json(&body)
         .send()
         .await
         .map_err(|e| format!("gateway unreachable: {e}"))?;
@@ -274,11 +288,128 @@ async fn history_clear(conn: Conn) -> Result<Value, String> {
     Ok(body)
 }
 
+// -- companion management ----------------------------------------------------
+
+/// Companion routes return plain JSON on success and
+/// `{"error":{"message":...}}` on failure; this checks the status against an
+/// already-parsed body.
+fn companions_check(status: reqwest::StatusCode, body: &Value, fallback: &str) -> Result<Value, String> {
+    if status.is_success() {
+        return Ok(body.clone());
+    }
+    let message = body
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or(fallback);
+    Err(format!("{status}: {message}"))
+}
+
+#[tauri::command]
+async fn companions_list(conn: Conn) -> Result<Value, String> {
+    let resp = conn
+        .request(reqwest::Method::GET, "/etern/companions")
+        .send()
+        .await
+        .map_err(|e| format!("gateway unreachable: {e}"))?;
+    let status = resp.status();
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("bad companions response: {e}"))?;
+    companions_check(status, &body, "gateway rejected the companion list")
+}
+
+#[tauri::command]
+async fn companions_create(conn: Conn, id: String, name: String) -> Result<Value, String> {
+    let resp = conn
+        .request(reqwest::Method::POST, "/etern/companions")
+        .json(&json!({ "id": id, "name": name }))
+        .send()
+        .await
+        .map_err(|e| format!("gateway unreachable: {e}"))?;
+    let status = resp.status();
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("bad companions response: {e}"))?;
+    companions_check(status, &body, "gateway rejected the companion")
+}
+
+#[tauri::command]
+async fn companions_rename(conn: Conn, id: String, name: String) -> Result<Value, String> {
+    let path = format!("/etern/companions/{}", urlencoding(&id));
+    let resp = conn
+        .request(reqwest::Method::PUT, path.as_str())
+        .json(&json!({ "name": name }))
+        .send()
+        .await
+        .map_err(|e| format!("gateway unreachable: {e}"))?;
+    let status = resp.status();
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("bad companions response: {e}"))?;
+    companions_check(status, &body, "gateway rejected the rename")
+}
+
+#[tauri::command]
+async fn companions_delete(conn: Conn, id: String) -> Result<Value, String> {
+    let path = format!("/etern/companions/{}", urlencoding(&id));
+    let resp = conn
+        .request(reqwest::Method::DELETE, path.as_str())
+        .send()
+        .await
+        .map_err(|e| format!("gateway unreachable: {e}"))?;
+    let status = resp.status();
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("bad companions response: {e}"))?;
+    companions_check(status, &body, "gateway rejected the delete")
+}
+
+#[tauri::command]
+async fn companions_duplicate(
+    conn: Conn,
+    id: String,
+    new_id: String,
+    new_name: String,
+    copy_memory: bool,
+    copy_chat: bool,
+) -> Result<Value, String> {
+    let path = format!("/etern/companions/{}/duplicate", urlencoding(&id));
+    let resp = conn
+        .request(reqwest::Method::POST, path.as_str())
+        .json(&json!({
+            "new_id": new_id,
+            "new_name": new_name,
+            "copy_memory": copy_memory,
+            "copy_chat": copy_chat,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("gateway unreachable: {e}"))?;
+    let status = resp.status();
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("bad companions response: {e}"))?;
+    companions_check(status, &body, "gateway rejected the duplicate")
+}
+
 /// Loads a bounded transcript from the gateway for the desktop chat view.
 #[tauri::command]
-async fn chat_history(conn: Conn) -> Result<Value, String> {
+async fn chat_history(
+    conn: Conn,
+    companion: Option<String>,
+) -> Result<Value, String> {
+    let mut url = String::from("/etern/turns?limit=500");
+    if let Some(c) = companion.filter(|c| !c.trim().is_empty()) {
+        url.push_str("&companion_id=");
+        url.push_str(&urlencoding(&c));
+    }
     let resp = conn
-        .request(reqwest::Method::GET, "/etern/turns?limit=500")
+        .request(reqwest::Method::GET, url.as_str())
         .send()
         .await
         .map_err(|e| format!("gateway unreachable: {e}"))?;
@@ -360,9 +491,14 @@ async fn journal_delete(conn: Conn, name: String) -> Result<Value, String> {
 // -- memory editor -----------------------------------------------------------
 
 #[tauri::command]
-async fn memory_get(conn: Conn) -> Result<Value, String> {
+async fn memory_get(conn: Conn, companion: Option<String>) -> Result<Value, String> {
+    let mut path = String::from("/etern/memory");
+    if let Some(c) = companion.filter(|c| !c.trim().is_empty()) {
+        path.push_str("?companion_id=");
+        path.push_str(&urlencoding(&c));
+    }
     let resp = conn
-        .request(reqwest::Method::GET, "/etern/memory")
+        .request(reqwest::Method::GET, path.as_str())
         .send()
         .await
         .map_err(|e| format!("gateway unreachable: {e}"))?;
@@ -382,10 +518,14 @@ async fn memory_get(conn: Conn) -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn memory_set(conn: Conn, content: String) -> Result<Value, String> {
+async fn memory_set(conn: Conn, content: String, companion: Option<String>) -> Result<Value, String> {
+    let mut body = json!({ "content": content });
+    if let Some(c) = companion.filter(|c| !c.trim().is_empty()) {
+        body["companion_id"] = json!(c);
+    }
     let resp = conn
         .request(reqwest::Method::PUT, "/etern/memory")
-        .json(&json!({ "content": content }))
+        .json(&body)
         .send()
         .await
         .map_err(|e| format!("gateway unreachable: {e}"))?;
@@ -692,6 +832,7 @@ async fn chat_send(
         personality,
         thinking,
         reasoning_effort,
+        companion,
     } = req;
     let personality = personality.unwrap_or_default();
     if personality.chars().count() > 2000 {
@@ -718,6 +859,7 @@ async fn chat_send(
         &options,
         &id,
         &personality,
+        companion.as_deref(),
         &cancel,
     )
     .await;
@@ -745,7 +887,10 @@ async fn chat_send(
     // digest skips intermediate messages on its own. Only the new exchange is
     // sent, never the whole history, and the request's own id makes the write
     // idempotent.
-    if let Some(payload) = recordable_turn(&id, &outcome.exchange) {
+    if let Some(mut payload) = recordable_turn(&id, &outcome.exchange) {
+        if let Some(c) = companion.filter(|c| !c.trim().is_empty()) {
+            payload["companion_id"] = json!(c);
+        }
         if let Err(e) = conn
             .request(reqwest::Method::POST, "/etern/turns")
             .json(&payload)
@@ -857,6 +1002,11 @@ pub fn run() {
             journal_delete,
             memory_get,
             memory_set,
+            companions_list,
+            companions_create,
+            companions_rename,
+            companions_delete,
+            companions_duplicate,
             chat_history,
             chat_send,
             chat_cancel,

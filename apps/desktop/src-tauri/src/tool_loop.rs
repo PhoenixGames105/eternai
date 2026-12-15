@@ -349,6 +349,7 @@ pub async fn run<S: Sink + ?Sized>(
     options: &Value,
     id: &str,
     personality: &str,
+    companion: Option<&str>,
     cancel: &CancelFlag,
 ) -> Result<Outcome, String> {
     // The caller hands us the whole history with the new prompt already
@@ -468,7 +469,7 @@ pub async fn run<S: Sink + ?Sized>(
             ToolMode::Text | ToolMode::None => ChatMessage::text("assistant", &text),
         });
 
-        let mut results = execute(conn, id, &calls).await?;
+        let mut results = execute(conn, id, companion, &calls).await?;
         // One automatic retry, only for calls the gateway said were retryable
         // (PLAN §6). Results keep their original order.
         let retry: Vec<ToolCall> = calls
@@ -478,7 +479,7 @@ pub async fn run<S: Sink + ?Sized>(
             .map(|r| r.0.clone())
             .collect();
         if !retry.is_empty() {
-            for extra in execute(conn, id, &retry).await? {
+            for extra in execute(conn, id, companion, &retry).await? {
                 if let Some(slot) = results.iter_mut().find(|r| r.id == extra.id) {
                     *slot = extra;
                 }
@@ -922,11 +923,17 @@ impl Executed {
 /// The gateway answers `200` even for failed calls — the harness is meant to
 /// feed the error text back to the model — so only a transport or request-shape
 /// failure is an `Err` here.
-async fn execute(conn: &Conn, turn_id: &str, calls: &[ToolCall]) -> Result<Vec<Executed>, String> {
+async fn execute(
+    conn: &Conn,
+    turn_id: &str,
+    companion: Option<&str>,
+    calls: &[ToolCall],
+) -> Result<Vec<Executed>, String> {
     if calls.is_empty() {
         return Ok(Vec::new());
     }
-    let body = json!({
+    // The companion decides where `remember`/`recall` land on the gateway.
+    let mut body = json!({
         "model": "desktop",
         "turn_id": turn_id,
         "calls": calls
@@ -938,6 +945,9 @@ async fn execute(conn: &Conn, turn_id: &str, calls: &[ToolCall]) -> Result<Vec<E
             }))
             .collect::<Vec<_>>(),
     });
+    if let Some(c) = companion.filter(|c| !c.trim().is_empty()) {
+        body["companion_id"] = json!(c);
+    }
     let resp = conn
         .request(reqwest::Method::POST, "/etern/tools/execute")
         .json(&body)

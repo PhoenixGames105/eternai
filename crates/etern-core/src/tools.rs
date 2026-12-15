@@ -1112,6 +1112,20 @@ impl ToolRuntime {
         self
     }
 
+    /// A copy of this runtime whose `remember`/`recall` land in the memory
+    /// file under `root` (`<root>/memory/MEMORY.md`) instead of the sandbox
+    /// root's. Sandbox and backends are shared — only the memory target moves.
+    pub fn with_memory_root(&self, root: &std::path::Path) -> CoreResult<Self> {
+        Ok(ToolRuntime {
+            specs: self.specs.clone(),
+            sandbox: self.sandbox.clone(),
+            memory: MemoryStore::new(root)?,
+            searcher: self.searcher.clone(),
+            fetcher: self.fetcher.clone(),
+            generator: self.generator.clone(),
+        })
+    }
+
     /// Removes a tool from the advertised set, so `validate_call` refuses it
     /// too. Used when a backend the tool depends on is switched off — a model
     /// that is never told about `generate_image` cannot waste a round trying it.

@@ -400,6 +400,7 @@ async fn native_tool_call_round_trips_and_is_journaled() {
         &json!({"model": "test"}),
         "turn-1",
         "",
+        None,
         &CancelFlag::default(),
     )
     .await
@@ -460,6 +461,7 @@ async fn text_protocol_is_used_when_the_template_cannot_carry_tools() {
         &json!({}),
         "turn-2",
         "warm and concise",
+        None,
         &CancelFlag::default(),
     )
         .await
@@ -509,7 +511,7 @@ async fn an_endless_model_hits_the_round_budget_and_says_so() {
     let gateway = MockGateway::start(Script::Endless, true, true);
     let recorder = Recorder::default();
 
-    let outcome = tool_loop::run(&recorder, &gateway.conn(), prompt(), &json!({}), "turn-3", "", &CancelFlag::default())
+    let outcome = tool_loop::run(&recorder, &gateway.conn(), prompt(), &json!({}), "turn-3", "", None, &CancelFlag::default())
         .await
         .expect("loop stops itself");
 
@@ -549,6 +551,7 @@ async fn a_stopped_turn_keeps_the_partial_reply_and_stops_reading() {
         &json!({}),
         "turn-5",
         "",
+        None,
         &cancel,
     )
     .await
@@ -581,7 +584,7 @@ async fn a_stop_before_the_first_round_ends_the_turn_without_generating() {
     let cancel = CancelFlag::default();
     cancel.cancel();
 
-    let outcome = tool_loop::run(&recorder, &gateway.conn(), prompt(), &json!({}), "turn-6", "", &cancel)
+    let outcome = tool_loop::run(&recorder, &gateway.conn(), prompt(), &json!({}), "turn-6", "", None, &cancel)
         .await
         .expect("a pre-set stop ends immediately");
 
@@ -598,7 +601,7 @@ async fn a_gateway_without_tools_stays_a_plain_chat() {
     let gateway = MockGateway::start(Script::PlainProse, true, false);
     let recorder = Recorder::default();
 
-    let outcome = tool_loop::run(&recorder, &gateway.conn(), prompt(), &json!({}), "turn-4", "", &CancelFlag::default())
+    let outcome = tool_loop::run(&recorder, &gateway.conn(), prompt(), &json!({}), "turn-4", "", None, &CancelFlag::default())
         .await
         .expect("plain chat completes");
 
@@ -644,6 +647,7 @@ async fn an_attached_image_becomes_a_multimodal_request_when_the_engine_can_see(
         &json!({}),
         "turn-img-1",
         "",
+        None,
         &CancelFlag::default(),
     )
     .await
@@ -682,6 +686,7 @@ async fn a_reference_is_left_as_text_when_the_engine_cannot_see() {
         &json!({}),
         "turn-img-2",
         "",
+        None,
         &CancelFlag::default(),
     )
     .await
@@ -704,6 +709,7 @@ async fn a_reference_the_gateway_cannot_serve_does_not_break_the_turn() {
         &json!({}),
         "turn-img-3",
         "",
+        None,
         &CancelFlag::default(),
     )
     .await
@@ -734,6 +740,7 @@ async fn only_the_newest_pictures_are_re_sent() {
         &json!({}),
         "turn-img-4",
         "",
+        None,
         &CancelFlag::default(),
     )
     .await
@@ -766,6 +773,7 @@ async fn a_generated_image_is_reported_to_the_ui_and_stays_a_path_in_the_transcr
         &json!({}),
         "turn-img-5",
         "",
+        None,
         &CancelFlag::default(),
     )
     .await
@@ -794,6 +802,7 @@ async fn an_unavailable_image_server_reports_no_picture() {
         &json!({}),
         "turn-img-6",
         "",
+        None,
         &CancelFlag::default(),
     )
     .await

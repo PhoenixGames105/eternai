@@ -420,6 +420,33 @@ button.ghost:hover {
   font-size: 15px;
 }
 
+/* ---------- companions ---------- */
+
+#companion-select {
+  max-width: 180px;
+}
+
+.companion-admin li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  justify-content: space-between;
+  cursor: default;
+}
+
+.companion-admin li.companion-duplicate-form {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+
+.companion-admin .row {
+  flex-shrink: 0;
+}
+
+.companion-admin input[type="text"] {
+  min-width: 140px;
+}
+
 .journal-list {
   list-style: none;
   margin: 0;

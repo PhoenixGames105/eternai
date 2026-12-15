@@ -769,6 +769,11 @@ pub struct ToolExecuteRequest {
     /// Turn id for provenance; defaults to `"unknown"`.
     #[serde(default)]
     pub turn_id: Option<String>,
+    /// Which companion the calls belong to. `remember`/`recall` land in that
+    /// companion's memory file; everything else uses the shared sandbox.
+    /// Omitted or `"default"` means the shared desktop memory.
+    #[serde(default)]
+    pub companion_id: Option<String>,
     pub calls: Vec<ToolCall>,
 }
 
@@ -838,7 +843,25 @@ async fn handle_tools_execute(
     };
 
     // File I/O and the blocking SearXNG client must not run on an async worker.
+    // The default companion shares the global runtime; a named one gets a
+    // copy with its memory re-anchored so `remember`/`recall` stay scoped.
     let runtime = state.tools.clone();
+    let runtime = match crate::memory_api::companion_or_default(req.companion_id.as_deref()) {
+        companion if companion != etern_core::DEFAULT_COMPANION_ID => {
+            let root = crate::memory_api::memory_root(&state.cfg.tool_root, Some(&companion));
+            match runtime.with_memory_root(&root) {
+                Ok(scoped) => Arc::new(scoped),
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": {"message": format!("companion memory unavailable: {e}")}})),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        _ => runtime,
+    };
     let results = tokio::task::spawn_blocking(move || {
         req.calls
             .iter()
@@ -929,15 +952,17 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_state(token: Option<&str>) -> Arc<AppState> {
-        let cfg = GatewayConfig {
-            token: token.map(str::to_string),
-            ..GatewayConfig::default()
-        };
         // A throwaway sandbox per test keeps `remember`/`write_file` off the
-        // real working directory.
+        // real working directory. `tool_root` follows it so companion-scoped
+        // memory (rooted at `tool_root/companions/<id>`) is disposable too.
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("etern-tools-test-{}-{}", std::process::id(), n));
+        let mut cfg = GatewayConfig {
+            token: token.map(str::to_string),
+            ..GatewayConfig::default()
+        };
+        cfg.tool_root = dir.clone();
         let sandbox = etern_core::Sandbox::desktop(&dir).expect("test sandbox");
         let tools = Arc::new(
             ToolRuntime::new(DeviceProfile::Desktop, sandbox, Arc::new(UnavailableSearcher))
@@ -1194,6 +1219,61 @@ mod tests {
         assert_eq!(results[0]["ok"], true);
         assert_eq!(results[1]["ok"], true);
         assert_eq!(results[1]["content"]["content"], "hi there");
+    }
+
+    #[tokio::test]
+    async fn execute_scopes_remember_and_recall_to_the_companion() {
+        let state = test_state(None);
+        // A remember for "aria" lands in that companion's memory file...
+        let (status, _) = post_json(
+            app(state.clone()),
+            "/etern/tools/execute",
+            json!({
+                "model": "big",
+                "turn_id": "t1",
+                "companion_id": "aria",
+                "calls": [
+                    {"id": "c1", "name": "remember", "arguments": {"fact": "likes oolong tea", "category": "user_preference"}}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let file = state.cfg.tool_root.join("companions").join("aria").join("memory").join("MEMORY.md");
+        let text = std::fs::read_to_string(&file).expect("aria memory file exists");
+        assert!(text.contains("oolong"), "unexpected memory content: {text}");
+
+        // ...and recall without the companion never sees it.
+        let (status, body) = post_json(
+            app(state.clone()),
+            "/etern/tools/execute",
+            json!({
+                "calls": [{"id": "c2", "name": "recall", "arguments": {}}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["results"][0]["ok"], true);
+        assert!(
+            !body["results"][0]["content"]["facts"].to_string().contains("oolong"),
+            "default recall leaked a companion fact: {body}"
+        );
+
+        // ...while recall scoped to aria does.
+        let (_status, body) = post_json(
+            app(state),
+            "/etern/tools/execute",
+            json!({
+                "companion_id": "aria",
+                "calls": [{"id": "c3", "name": "recall", "arguments": {}}]
+            }),
+        )
+        .await;
+        assert_eq!(body["results"][0]["ok"], true);
+        assert!(
+            body["results"][0]["content"]["facts"].to_string().contains("oolong"),
+            "aria recall missed its own fact: {body}"
+        );
     }
 
     #[tokio::test]

@@ -80,10 +80,17 @@
   companion-scoped — default keeps the legacy `tool_root/memory/MEMORY.md`,
   others live at `tool_root/companions/<id>/memory/MEMORY.md`; phone memory
   sync + memory editor pass the active companion; companions API gained the
-  auth checks it was missing.
-- Next: desktop Tauri companion UI (+ per-companion memory editor wiring);
-  desktop-side tool root per companion (remember/recall targets);
-  per-companion outreach/image settings; rebuild binaries; release.
+  auth checks it was missing; desktop Tauri companion UI (companion selector in
+  the topbar, create/rename/duplicate/delete in Settings, per-companion
+  personality cache, chat history + memory editor scoped to the active
+  companion, chat_send records the companion on its turn); desktop
+  remember/recall land in the companion's own memory file
+  (`/etern/tools/execute` takes `companion_id`; `ToolRuntime::with_memory_root`
+  re-anchors the memory backend while sharing the sandbox); gateway
+  test-state tool_root is now a throwaway dir so companion-scoped tool memory
+  stays disposable.
+- Next: per-companion image settings (if wanted); rebuild binaries
+  (cargo ndk arm64 .so + `npm run tauri build` in apps/desktop); release.
 
 ### Phase 3 — semantic/vector search (not started)
 - Optional local embedding model for "find memories similar to this feeling"

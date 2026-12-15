@@ -14,6 +14,7 @@
           <span class="dot"></span><span id="engine-label">checking…</span>
         </div>
         <div id="model-chip" class="chip chip-model" title="Loaded model">—</div>
+        <select id="companion-select" title="Active companion"></select>
         <div class="spacer"></div>
         <nav class="tabs">
           <button class="tab active" data-view="chat">Chat</button>
@@ -100,9 +101,22 @@
           </div>
           <div id="set-status" class="status"></div>
 
+          <h2 class="mt">Companions</h2>
+          <p class="hint">
+            Each companion keeps its own chat history, memory file, and personality.
+            Switching here switches what the chat view shows and what the phone syncs.
+          </p>
+          <div class="row">
+            <input id="companion-new-id" type="text" placeholder="id (a-z, 0-9, -)" spellcheck="false" />
+            <input id="companion-new-name" type="text" placeholder="Display name" />
+            <button id="companion-create">Create</button>
+          </div>
+          <ul id="companion-admin-list" class="journal-list companion-admin"></ul>
+          <div id="companion-status" class="status"></div>
+
           <h2 class="mt">Personality</h2>
           <p class="hint">
-            A shared style preference for both models. It affects tone only and does not
+            A style preference for the active companion. It affects tone only and does not
             replace system instructions, change tool behavior, or change memory rules.
             Changes sync through the gateway; the last edit wins.
           </p>
