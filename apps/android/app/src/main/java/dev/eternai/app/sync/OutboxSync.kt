@@ -4,6 +4,7 @@ import android.util.Log
 import dev.eternai.app.EternApplication
 import dev.eternai.app.net.GatewayException
 import dev.eternai.core.EternException
+import dev.eternai.core.Outbox
 import dev.eternai.core.WindowResult
 import dev.eternai.core.disposeWindow
 import dev.eternai.core.parsePushAck
@@ -27,11 +28,18 @@ class OutboxSync(private val app: EternApplication) {
 
     private val prefs = app.prefs
     private val gateway = app.gateway
-    private val outbox = app.outbox
-    private val pendingDeletes = app.pendingDeletes
-
     /** Id of the companion this sync round is operating on. */
     private val activeId: String get() = app.context.activeId
+
+    /**
+     * The active companion's outbox and delete queue. Resolved per sync round
+     * rather than captured at construction: a companion switch rebuilds both
+     * handles per directory, and holding a stale one would push the previous
+     * companion's turns under the new companion's id — then install the empty
+     * window the gateway proposes back over the live conversation.
+     */
+    private val outbox: Outbox get() = app.outbox
+    private val pendingDeletes: PendingDeletes get() = app.pendingDeletes
 
     /**
      * The active companion's data directory. Resolved per sync round rather
