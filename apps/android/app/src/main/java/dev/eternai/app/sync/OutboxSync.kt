@@ -286,7 +286,13 @@ class OutboxSync(private val app: EternApplication) {
     private suspend fun pullTranscript(): TranscriptPull {
         val device = prefs.device ?: return TranscriptPull.Error("not paired")
         return try {
-            val body = gateway.get(PATH_TRANSCRIPT, device)
+            // Scoped to the active companion; unscoped, a switch to a fresh
+            // companion would immediately reinstall the default's bubbles.
+            val body = gateway.get(
+                "$PATH_TRANSCRIPT?companion_id=" +
+                    java.net.URLEncoder.encode(activeId, "UTF-8"),
+                device,
+            )
             val turns = parseTranscriptTurns(body)
             app.context.setHistory(turns)
             TranscriptPull.Installed(turns.size)
@@ -382,7 +388,16 @@ class OutboxSync(private val app: EternApplication) {
     suspend fun clearRemoteHistory(): Result<Long> {
         val device = prefs.device ?: return Result.failure(IllegalStateException("not paired"))
         return runCatching {
-            val body = gateway.post(PATH_CLEAR, device, """{"confirm":true}""")
+            // Scoped to the active companion; unscoped, clearing one companion
+            // would purge this device's turns in every companion.
+            val body = gateway.post(
+                PATH_CLEAR,
+                device,
+                JSONObject()
+                    .put("confirm", true)
+                    .put("companion_id", activeId)
+                    .toString(),
+            )
             val json = JSONObject(body)
             if (json.has("error")) error(json.optJSONObject("error")?.optString("message") ?: "gateway refused")
             json.optLong("cleared", 0L)
