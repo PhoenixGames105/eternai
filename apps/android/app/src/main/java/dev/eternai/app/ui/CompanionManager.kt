@@ -5,6 +5,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.*
@@ -28,11 +29,13 @@ fun CompanionManagerSheet(
     registry: CompanionRegistry,
     onCompanionChanged: () -> Unit,
     onSelect: (String) -> Unit,
+    onPublish: (id: String, name: String, personality: String) -> Unit = { _, _, _ -> },
 ) {
     var companions by remember { mutableStateOf(registry.list()) }
     var activeId by remember { mutableStateOf(registry.activeId(prefs)) }
     var showCreateForm by remember { mutableStateOf(false) }
     var showRenameForm by remember { mutableStateOf<CompanionRegistry.CompanionInfo?>(null) }
+    var showDuplicateForm by remember { mutableStateOf<CompanionRegistry.CompanionInfo?>(null) }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -57,7 +60,7 @@ fun CompanionManagerSheet(
                             onDismiss()
                         },
                         onRename = { showRenameForm = companion },
-                        onDuplicate = { /* TODO: duplicate UI */ },
+                        onDuplicate = { showDuplicateForm = companion },
                         onDelete = if (companion.id == CompanionRegistry.DEFAULT_ID) null else {
                             {
                                 registry.delete(prefs, companion)
@@ -87,9 +90,29 @@ fun CompanionManagerSheet(
         CreateCompanionDialog(
             onDismiss = { showCreateForm = false },
             onCreate = { id, name ->
-                registry.create(prefs, id, name)
+                val companion = registry.create(prefs, id, name)
+                onPublish(companion.id, companion.name, companion.personality)
                 companions = registry.list()
                 showCreateForm = false
+            }
+        )
+    }
+
+    showDuplicateForm?.let { source ->
+        DuplicateCompanionDialog(
+            source = source,
+            onDismiss = { showDuplicateForm = null },
+            onDuplicate = { id, name, copyMemory ->
+                val companion = registry.create(
+                    prefs,
+                    id,
+                    name,
+                    personality = prefs.personalityFor(source.id),
+                    copyFrom = if (copyMemory) source else null,
+                )
+                onPublish(companion.id, companion.name, companion.personality)
+                companions = registry.list()
+                showDuplicateForm = null
             }
         )
     }
@@ -137,6 +160,9 @@ private fun CompanionRow(
             IconButton(onClick = onRename) {
                 Icon(Icons.Default.Edit, contentDescription = "Rename")
             }
+            IconButton(onClick = onDuplicate) {
+                Icon(Icons.Default.ContentCopy, contentDescription = "Duplicate")
+            }
             if (onDelete != null) {
                 IconButton(onClick = onDelete) {
                     Icon(Icons.Default.Delete, contentDescription = "Delete")
@@ -180,6 +206,62 @@ private fun CreateCompanionDialog(
                 enabled = id.isNotBlank() && name.isNotBlank()
             ) {
                 Text("Create")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+/**
+ * Duplicate dialog: new id and name, plus an opt-in to copy the source's
+ * memory and journal files. The duplicate starts as a separate conversation;
+ * nothing is copied automatically.
+ */
+@Composable
+private fun DuplicateCompanionDialog(
+    source: CompanionRegistry.CompanionInfo,
+    onDismiss: () -> Unit,
+    onDuplicate: (id: String, name: String, copyMemory: Boolean) -> Unit,
+) {
+    var name by remember { mutableStateOf("${source.name} copy") }
+    var id by remember { mutableStateOf("${source.id}-copy") }
+    var copyMemory by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Duplicate ${source.name}") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Name") },
+                    singleLine = true
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = id,
+                    onValueChange = { id = it.lowercase().filter { c -> c.isLetterOrDigit() || c == '-' || c == '_' } },
+                    label = { Text("ID (lowercase, no spaces)") },
+                    singleLine = true
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = copyMemory, onCheckedChange = { copyMemory = it })
+                    Text("Copy memory and journal", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onDuplicate(id, name, copyMemory) },
+                enabled = id.isNotBlank() && name.isNotBlank()
+            ) {
+                Text("Duplicate")
             }
         },
         dismissButton = {

@@ -217,6 +217,26 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private fun companionNameFor(id: String): String =
         eternApp.companions.list().firstOrNull { it.id == id }?.name ?: ""
 
+    /**
+     * Pushes a companion created on this device so the desktop sees it.
+     * A conflict (id already known on the desktop) just re-points the name/
+     * personality there. Best-effort: an offline phone keeps working, and the
+     * companion row appears on the desktop as soon as its first turn syncs.
+     */
+    fun publishCompanion(id: String, name: String, personality: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                eternApp.gateway.upsertCompanion(id, name, personality)
+            } catch (e: Exception) {
+                // Offline is normal here; the companion also surfaces on the
+                // desktop once its first turn syncs, so this is only a notice.
+                _ui.update {
+                    it.copy(notice = "companion saved on this phone; the desktop will pick it up when it is reachable")
+                }
+            }
+        }
+    }
+
     data class Bubble(
         val id: String,
         val role: String,

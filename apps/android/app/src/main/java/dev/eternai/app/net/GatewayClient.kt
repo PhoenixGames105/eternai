@@ -184,6 +184,35 @@ class GatewayClient(private val prefs: Prefs) {
     fun putImageSettings(device: DeviceIdentity, bodyJson: String): String =
         put("/etern/image-settings", device, bodyJson)
 
+    // -- companions -------------------------------------------------------------
+
+    /**
+     * Registers or renames a companion on the desktop, so creations made
+     * offline on the phone eventually appear in the desktop's selector.
+     * Returns true when the desktop accepted the companion. Throws
+     * [GatewayException] when unreachable — callers treat that as "retry
+     * later", the companion row also appears via the first synced turn.
+     */
+    fun upsertCompanion(id: String, name: String, personality: String): Boolean {
+        val device = prefs.device
+            ?: throw GatewayException(message = "not paired")
+        val body = JSONObject()
+            .put("id", id)
+            .put("name", name)
+            .put("personality", personality.ifBlank { JSONObject.NULL })
+            .toString()
+        try {
+            post("/etern/companions", device, body)
+            return true
+        } catch (e: GatewayException) {
+            if (e.message?.contains("already exists") == true) {
+                put("/etern/companions/$id", device, JSONObject().put("name", name).toString())
+                return true
+            }
+            throw e
+        }
+    }
+
     // -- memory editor ---------------------------------------------------------
 
     /** `MEMORY.md` and its token count for one companion. */

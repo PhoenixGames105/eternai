@@ -269,8 +269,14 @@ tabs.forEach((tab) =>
       void refreshMemory();
       void refreshHostStatus();
     }
+    // Companions created on the phone only reach this list when refreshed.
+    if (name === "settings" || name === "chat") void loadCompanions();
   }),
 );
+
+// Re-check the companion list whenever the window regains focus, so a
+// companion created on the phone shows up without a manual restart.
+window.addEventListener("focus", () => void loadCompanions());
 
 // ---------------------------------------------------------------------------
 // Engine status chip (poll /health via the Rust shell)
@@ -1413,9 +1419,9 @@ async function loadCompanions(): Promise<CompanionRow[]> {
     const res = (await invoke("companions_list", { conn })) as CompanionRow[];
     companions = Array.isArray(res) ? res : [];
   } catch {
-    // A gateway that has not been contacted yet (or an older one) simply has
-    // no list to show; the default companion still works unlisted.
-    companions = [];
+    // A gateway that has not been contacted yet (or a transient failure) must
+    // not wipe a list we already have; the default companion works unlisted.
+    if (companions.length === 0) companions = [];
   }
   if (!companions.some((c) => c.id === activeCompanionId)) {
     activeCompanionId = DEFAULT_COMPANION_ID;

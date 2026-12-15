@@ -149,6 +149,7 @@ fun ChatScreen(vm: ChatViewModel) {
             registry = app.companions,
             onCompanionChanged = { vm.refreshCompanionName() },
             onSelect = { vm.switchCompanion(it) },
+            onPublish = { id, name, personality -> vm.publishCompanion(id, name, personality) },
         )
     }
 
