@@ -1,5 +1,8 @@
 ﻿package dev.eternai.app.ui
 
+import androidx.compose.ui.platform.LocalContext
+import dev.eternai.app.EternApplication
+
 import android.Manifest
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -136,6 +139,17 @@ fun ChatScreen(vm: ChatViewModel) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     var prompt by rememberSaveable { mutableStateOf("") }
     var deviceName by rememberSaveable { mutableStateOf("Galaxy Fold") }
+    var showCompanionManager by remember { mutableStateOf(false) }
+
+    if (showCompanionManager) {
+        val app = LocalContext.current.applicationContext as EternApplication
+        CompanionManagerSheet(
+            onDismiss = { showCompanionManager = false },
+            prefs = app.prefs,
+            registry = app.companions,
+            onCompanionChanged = { vm.refreshCompanionName() },
+        )
+    }
 
     // The recogniser needs RECORD_AUDIO at runtime; the mic is only offered once
     // it has been granted, so a tap never silently does nothing.
@@ -186,7 +200,7 @@ fun ChatScreen(vm: ChatViewModel) {
                     // ellipsizing alone keeps a long label from pushing the actions
                     // off the end of a cover-display bar.
                     Text(
-                        "eternAI",
+                        ui.companionName.ifBlank { "eternAI" },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -194,6 +208,9 @@ fun ChatScreen(vm: ChatViewModel) {
                 actions = {
                     StatusChip(ui, wide)
                     if (wide) {
+                        TextButton(onClick = { showCompanionManager = true }) {
+                            Text("Companions")
+                        }
                         TextButton(onClick = { vm.showModelPicker() }, enabled = !ui.busy) {
                             Text("Settings")
                         }
@@ -1374,6 +1391,28 @@ private fun CheckInsSection(vm: ChatViewModel, ui: ChatViewModel.UiState) {
              style = MaterialTheme.typography.bodySmall,
              color = MaterialTheme.colorScheme.onSurfaceVariant,
          )
+         Spacer(Modifier.height(12.dp))
+         Row(
+             Modifier.fillMaxWidth(),
+             verticalAlignment = Alignment.CenterVertically,
+         ) {
+             Column(Modifier.weight(1f)) {
+                 Text("Enable check-ins", style = MaterialTheme.typography.bodyMedium)
+                 Text(
+                     if (ui.outreachEnabled) {
+                         "On — the companion reaches out when the timers allow."
+                     } else {
+                         "Off — no check-ins. Turn on to let the companion start conversations."
+                     },
+                     style = MaterialTheme.typography.bodySmall,
+                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                 )
+             }
+             Switch(
+                 checked = ui.outreachEnabled,
+                 onCheckedChange = { vm.setOutreachEnabled(it) },
+             )
+         }
          Spacer(Modifier.height(12.dp))
          OutlinedButton(
              onClick = { vm.triggerOutreach() },

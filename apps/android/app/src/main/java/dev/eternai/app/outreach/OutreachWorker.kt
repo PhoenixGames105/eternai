@@ -72,9 +72,15 @@ class OutreachWorker(
                 Log.i(TAG, "wake: not paired, skipping")
                 return@withContext Result.success()
             }
+            // Outreach is off until the user opts in; a forced run (the test
+            // button) still works so the feature can be verified before enabling.
+            val forced = inputData.getBoolean(KEY_FORCED, false)
+            if (!prefs.outreachEnabled && !forced) {
+                Log.i(TAG, "wake: outreach disabled, skipping")
+                return@withContext Result.success()
+            }
             // A forced run (Settings > Test check-in now) skips the deadline,
             // quiet hours, and the idle gate; only pairing and reachability apply.
-            val forced = inputData.getBoolean(KEY_FORCED, false)
             // Test mode is a standing forced run: every wake checks in until the
             // tester turns it off.
             val testMode = prefs.outreachTestMode

@@ -113,7 +113,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             outreachMinGapHours = prefs.outreachMinGapHours,
             outreachQuietStartHour = prefs.outreachQuietStartHour,
             outreachQuietEndHour = prefs.outreachQuietEndHour,
+            outreachEnabled = prefs.outreachEnabled,
             outreachTestMode = prefs.outreachTestMode,
+            companionName = getApplication<EternApplication>().companions.activeId(prefs).let { id ->
+                getApplication<EternApplication>().companions.list().firstOrNull { it.id == id }?.name ?: ""
+            },
             edgeThinking = prefs.edgeThinking,
             remoteThinking = prefs.remoteThinking,
             remoteReasoningEffort = prefs.remoteReasoningEffort,
@@ -234,8 +238,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val outreachQuietStartHour: Int = Prefs.DEFAULT_QUIET_START_HOUR,
         /** Device-local hour greetings resume. */
         val outreachQuietEndHour: Int = Prefs.DEFAULT_QUIET_END_HOUR,
+        /** Master switch for proactive check-ins; off by default. */
+        val outreachEnabled: Boolean = false,
         /** True while testing: every wake checks in, gates ignored. */
         val outreachTestMode: Boolean = false,
+        /** Display name of the currently active companion. */
+        val companionName: String = "",
         /** False when the device ships no recogniser; a dead mic button is worse than none. */
         val voiceAvailable: Boolean = true,
         val importing: ImportProgress? = null,
@@ -1082,6 +1090,19 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val value = hour.coerceIn(0, 23)
         prefs.outreachQuietStartHour = value
         _ui.update { it.copy(outreachQuietStartHour = value) }
+    }
+
+    /** Enable/disable proactive outreach. */
+    fun setOutreachEnabled(enabled: Boolean) {
+        prefs.outreachEnabled = enabled
+        _ui.update { it.copy(outreachEnabled = enabled) }
+    }
+
+    /** Refresh the displayed companion name after the manager closes. */
+    fun refreshCompanionName() {
+        val app = getApplication<EternApplication>()
+        val name = app.companions.list().firstOrNull { it.id == prefs.activeCompanionId }?.name ?: ""
+        _ui.update { it.copy(companionName = name) }
     }
 
     /** Test mode: fires a check-in on every wake (~30 min), gates ignored. */

@@ -34,6 +34,7 @@
 //! Everything except `/health` requires a bearer token when one is configured.
 
 mod auth;
+pub mod companions_api;
 pub mod config;
 mod engine;
 mod fetch;
@@ -331,6 +332,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .merge(turns_api::routes())
         .merge(pairing_api::routes())
         .merge(image_api::routes())
+        .merge(companions_api::routes())
         .with_state(state)
 }
 

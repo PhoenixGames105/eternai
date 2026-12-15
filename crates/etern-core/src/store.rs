@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS turns (
     engine      TEXT NOT NULL DEFAULT '',
     model       TEXT NOT NULL DEFAULT '',
     device_id   TEXT NOT NULL DEFAULT '',
-    seq         INTEGER NOT NULL DEFAULT 0
+    seq         INTEGER NOT NULL DEFAULT 0,
+    companion_id TEXT NOT NULL DEFAULT 'default'
 );
 
 -- Idempotency key for outbox replays. A device re-pushing a turn it already
@@ -29,6 +30,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_device_seq
     ON turns (device_id, seq) WHERE device_id != '';
 
 CREATE INDEX IF NOT EXISTS idx_turns_ts ON turns (ts);
+CREATE INDEX IF NOT EXISTS idx_turns_companion ON turns (companion_id);
 
 CREATE TABLE IF NOT EXISTS messages (
     turn_id      TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
@@ -77,6 +79,18 @@ CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
     body,
     tokenize='unicode61'
 );
+
+-- Companions: distinct chat contexts, each with independent memory and history.
+CREATE TABLE IF NOT EXISTS companions (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    personality TEXT,
+    created_ts  INTEGER NOT NULL
+);
+
+-- Migration: insert the default companion if the table is empty.
+INSERT OR IGNORE INTO companions (id, name, personality, created_ts)
+VALUES ('default', 'Default', NULL, strftime('%s', 'now') * 1000);
 "#;
 
 pub struct Store {
@@ -111,6 +125,15 @@ pub struct DeviceRecord {
     pub token: String,
     pub created_ts: i64,
     pub revoked: bool,
+}
+
+/// A companion: one conversation context with independent memory and history.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Companion {
+    pub id: String,
+    pub name: String,
+    pub personality: Option<String>,
+    pub created_ts: i64,
 }
 
 fn row_device(row: &Row<'_>) -> rusqlite::Result<DeviceRecord> {
@@ -265,15 +288,21 @@ impl Store {
 
     /// The `n` most recent interactive turns (desktop chat and phone sync),
     /// returned chronologically. Journal/system records are not chat history.
+    /// Scoped to the default companion for backward compatibility.
     pub fn latest_conversation_turns(&self, n: usize) -> CoreResult<Vec<Turn>> {
+        self.latest_conversation_turns_for_companion(n, "default")
+    }
+
+    /// The `n` most recent interactive turns for a specific companion.
+    pub fn latest_conversation_turns_for_companion(&self, n: usize, companion_id: &str) -> CoreResult<Vec<Turn>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT rowid FROM turns
-             WHERE kind IN ('chat', 'sync')
-             ORDER BY ts DESC, rowid DESC LIMIT ?1",
+             WHERE kind IN ('chat', 'sync') AND companion_id = ?1
+             ORDER BY ts DESC, rowid DESC LIMIT ?2",
         )?;
         let rowids: Vec<i64> = stmt
-            .query_map(params![n as i64], |r| r.get(0))?
+            .query_map(params![companion_id, n as i64], |r| r.get(0))?
             .filter_map(Result::ok)
             .collect();
         drop(stmt);
@@ -470,6 +499,85 @@ impl Store {
             )
             .optional()?
             .unwrap_or(0))
+    }
+
+    /// Lists all companions, ordered by creation time.
+    pub fn list_companions(&self) -> CoreResult<Vec<Companion>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, personality, created_ts FROM companions ORDER BY created_ts ASC",
+        )?;
+        let rows: Vec<Companion> = stmt
+            .query_map([], |row| {
+                Ok(Companion {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    personality: row.get(2)?,
+                    created_ts: row.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Looks a companion up by id.
+    pub fn companion_by_id(&self, id: &str) -> CoreResult<Option<Companion>> {
+        let conn = self.lock();
+        let result = conn
+            .query_row(
+                "SELECT id, name, personality, created_ts FROM companions WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(Companion {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        personality: row.get(2)?,
+                        created_ts: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(result)
+    }
+
+    /// Registers a new companion. Fails if the id already exists.
+    pub fn register_companion(&self, id: &str, name: &str, personality: Option<&str>, now_ts: i64) -> CoreResult<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO companions (id, name, personality, created_ts) VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, personality, now_ts],
+        )?;
+        Ok(())
+    }
+
+    /// Updates a companion's name and/or personality. Returns `false` if the companion doesn't exist.
+    pub fn update_companion(&self, id: &str, name: Option<&str>, personality: Option<&str>) -> CoreResult<bool> {
+        let conn = self.lock();
+        let current = match self.companion_by_id(id)? {
+            Some(c) => c,
+            None => return Ok(false),
+        };
+        let new_name = name.unwrap_or(&current.name);
+        let new_personality = personality.or(current.personality.as_deref());
+        conn.execute(
+            "UPDATE companions SET name = ?1, personality = ?2 WHERE id = ?3",
+            params![new_name, new_personality, id],
+        )?;
+        Ok(true)
+    }
+
+    /// Deletes a companion. Cascades to its turns. Returns the number of turns deleted.
+    pub fn delete_companion(&self, id: &str) -> CoreResult<u64> {
+        if id == "default" {
+            return Err(CoreError::io("cannot delete the default companion", std::io::Error::new(std::io::ErrorKind::Other, "protected")));
+        }
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction()?;
+        let turns = tx.execute("DELETE FROM turns WHERE companion_id = ?1", params![id])? as u64;
+        tx.execute("DELETE FROM turns_fts WHERE turn_id NOT IN (SELECT id FROM turns)", [])?;
+        tx.execute("DELETE FROM companions WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(turns)
     }
 
     pub fn record_journal_entry(

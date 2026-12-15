@@ -308,6 +308,13 @@ class Prefs(context: Context) {
         get() = sp.getLong(KEY_LAST_USER_ACTIVITY, 0L)
         set(value) = sp.edit().putLong(KEY_LAST_USER_ACTIVITY, value).apply()
 
+    /** Enable/disable proactive outreach (default: off). */
+    var outreachEnabled: Boolean
+        get() = sp.getBoolean(KEY_OUTREACH_ENABLED, false)
+        set(value) {
+            sp.edit().putBoolean(KEY_OUTREACH_ENABLED, value).apply()
+        }
+
     /** Epoch millis of the scheduled outreach; the worker only fires past it. */
     var outreachDeadlineMs: Long
         get() = sp.getLong(KEY_OUTREACH_DEADLINE, 0L)
@@ -340,6 +347,30 @@ class Prefs(context: Context) {
         set(value) = sp.edit()
             .putInt(KEY_OUTREACH_QUIET_END, value.coerceIn(0, 23))
             .apply()
+
+    /** Currently active companion id. */
+    var activeCompanionId: String
+        get() = sp.getString(KEY_ACTIVE_COMPANION, "default").orEmpty()
+        set(value) = sp.edit().putString(KEY_ACTIVE_COMPANION, value).apply()
+
+    /**
+     * Per-companion personality, namespaced by id. The default companion uses
+     * the legacy un-namespaced [personality] key so the migration is invisible.
+     */
+    fun personalityFor(companionId: String): String =
+        if (companionId == "default") personality
+        else sp.getString("personality_$companionId", "").orEmpty()
+
+    fun setPersonalityFor(companionId: String, value: String) {
+        val editor = sp.edit()
+        if (companionId == "default") {
+            editor.putString(KEY_PERSONALITY, value)
+                .putLong(KEY_PERSONALITY_UPDATED_AT, System.currentTimeMillis())
+        } else {
+            editor.putString("personality_$companionId", value)
+        }
+        editor.apply()
+    }
 
     /**
      * Test mode: the worker ignores the deadline/quiet/idle gates and fires on
@@ -385,6 +416,8 @@ class Prefs(context: Context) {
         const val KEY_PERSONALITY = "personality"
         const val KEY_PERSONALITY_UPDATED_AT = "personality_updated_at"
         const val KEY_LAST_USER_ACTIVITY = "last_user_activity_ms"
+        const val KEY_ACTIVE_COMPANION = "active_companion_id"
+        const val KEY_OUTREACH_ENABLED = "outreach_enabled"
         const val KEY_OUTREACH_DEADLINE = "outreach_deadline_ms"
         const val KEY_OUTREACH_IDLE_HOURS = "outreach_idle_hours"
         const val KEY_OUTREACH_MIN_GAP_HOURS = "outreach_min_gap_hours"
