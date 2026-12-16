@@ -454,6 +454,12 @@ button.ghost:hover {
   overflow-y: auto;
 }
 
+/* Inside the settings flex column, the list must keep its natural height,
+   otherwise flex-shrink squeezes it into a tiny internal scroll box. */
+#companion-admin-list {
+  flex-shrink: 0;
+}
+
 .journal-list li {
   padding: 8px 10px;
   border-radius: 8px;

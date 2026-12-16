@@ -223,6 +223,7 @@ fun ChatScreen(vm: ChatViewModel) {
                         OverflowMenu(
                             modelEnabled = !ui.busy,
                             syncEnabled = ui.paired && !ui.busy,
+                            onCompanions = { showCompanionManager = true },
                             onModel = { vm.showModelPicker() },
                             onSync = { vm.syncNow() },
                         )
@@ -507,13 +508,14 @@ private fun ServerLogSheet(vm: ChatViewModel) {
 /**
  * Overflow entry point for the secondary actions on a narrow screen.
  *
- * "Settings" and "Sync" are used rarely enough that a menu is cheaper than the
- * ~160dp two text buttons would cost on the cover display.
+ * "Companions", "Settings" and "Sync" are used rarely enough that a menu is
+ * cheaper than the three text buttons would cost on the cover display.
  */
 @Composable
 private fun OverflowMenu(
     modelEnabled: Boolean,
     syncEnabled: Boolean,
+    onCompanions: () -> Unit,
     onModel: () -> Unit,
     onSync: () -> Unit,
 ) {
@@ -523,6 +525,13 @@ private fun OverflowMenu(
             Icon(Icons.Filled.MoreVert, contentDescription = "More actions")
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(
+                text = { Text("Companions") },
+                onClick = {
+                    open = false
+                    onCompanions()
+                },
+            )
             DropdownMenuItem(
                 text = { Text("Settings") },
                 enabled = modelEnabled,
