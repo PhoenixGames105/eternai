@@ -1086,21 +1086,30 @@ function storedContextSize(): number {
 }
 
 /**
- * Drops the oldest exchanges until the pending window fits the context cap.
+ * Drops the oldest exchanges until the pending window fits the context cap
+ * with 20% of the cap held back as headroom (`TRIM_HEADROOM`) for the
+ * injected system, personality, and tool blocks and the next exchange.
  *
  * A rough char/4 token estimate is enough to keep a long session from
  * outrunning the server's window; the visible transcript keeps everything.
  * Returns the kept messages, always keeping the newest user message.
+ *
+ * Without the headroom, trimming to the cap alone leaves the window sitting
+ * right at the limit: injected blocks plus one exchange push it back over,
+ * and the engine reloads its whole prefix on every single message. The
+ * headroom buys several messages between reloads.
  */
+const TRIM_HEADROOM = 0.2;
+
 function trimHistoryToTokens(
   messages: ChatMessage[],
   capTokens: number,
 ): ChatMessage[] {
-  const estimateChars = capTokens * 4;
+  const budget = capTokens * 4 * (1 - TRIM_HEADROOM);
   let chars = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
     chars += messages[i].content.length;
-    if (chars > estimateChars) return messages.slice(i + 1);
+    if (chars > budget) return messages.slice(i + 1);
   }
   return [...messages];
 }

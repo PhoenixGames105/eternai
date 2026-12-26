@@ -255,7 +255,10 @@
             Caps how much conversation the app resends with each prompt, so a
             long session cannot outrun the server's window. The engine's own
             <code>-c</code> launch setting still applies; keep this at or below
-            it. Roughly 4 characters of text count as one token.
+            it. Roughly 4 characters of text count as one token. When the cap
+            is hit, the oldest 20% on top of the cap is dropped as well, to
+            leave headroom for the system, tool, and personality blocks and
+            the next exchange, so reloads happen less often.
           </p>
           <label class="field">
             <span>Context window</span>
