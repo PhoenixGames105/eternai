@@ -31,6 +31,11 @@ fun CompanionManagerSheet(
     onCompanionChanged: () -> Unit,
     onSelect: (String) -> Unit,
     onPublish: (id: String, name: String, personality: String) -> Unit = { _, _, _ -> },
+    /**
+     * Duplicates the companion on the gateway (personality, transcript,
+     * memory); the local registry edit is the caller's.
+     */
+    onDuplicate: (sourceId: String, id: String, name: String, copyMemory: Boolean) -> Unit = { _, _, _, _ -> },
     /** Reconciles the local list with the gateway's before the user acts. */
     onOpen: () -> Unit = {},
     /** Deletes the companion on the gateway; the registry edit is local. */
@@ -137,6 +142,12 @@ fun CompanionManagerSheet(
                     copyFrom = if (copyMemory) source else null,
                 )
                 onPublish(companion.id, companion.name, companion.personality)
+                // The gateway copy carries the personality and transcript the
+                // local duplicate would otherwise miss (the source's history
+                // lives on the desktop, not in this phone's directory). The
+                // local create already stamped the personality pref, so its
+                // sync timestamp wins and the gateway does not clobber it.
+                onDuplicate(source.id, companion.id, companion.name, copyMemory)
                 companions = registry.list()
                 showDuplicateForm = null
                 // Same as create: the duplicate becomes the active companion.

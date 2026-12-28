@@ -234,6 +234,40 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * Registers a duplicated companion on the gateway and asks it to copy the
+     * source's personality, transcript, and (opt-in) memory — the same
+     * duplication the desktop performs server-side, so a phone duplicate
+     * carries its history instead of starting blank. The local registry edit
+     * already happened in the manager sheet; this half only reaches the
+     * gateway. Best-effort: offline duplication stays local.
+     */
+    fun duplicateCompanion(sourceId: String, newId: String, newName: String, copyMemory: Boolean) {
+        if (!prefs.paired) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                eternApp.gateway.duplicateCompanion(
+                    sourceId = sourceId,
+                    newId = newId,
+                    newName = newName,
+                    copyMemory = copyMemory,
+                    copyChat = true,
+                )
+                eternApp.companions.markRegistered(setOf(newId))
+                _ui.update {
+                    it.copy(notice = listOfNotNull(
+                        "Companion duplicated on the desktop",
+                        if (copyMemory) null else " (memory not copied)",
+                    ).joinToString("") + ".")
+                }
+            } catch (e: Exception) {
+                _ui.update {
+                    it.copy(notice = "companion saved on this phone; the desktop will pick it up when it is reachable")
+                }
+            }
+        }
+    }
+
+    /**
      * Removes a companion from the gateway and, if it was active, rebuilds
      * the context on the default. The local registry removal is the caller's
      * (the manager sheet does it synchronously so its list repaints at once);

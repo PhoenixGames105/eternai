@@ -198,9 +198,15 @@ fn duplicate(
         .companion_by_id(source_id)?
         .ok_or_else(|| format!("companion {source_id} not found"))?;
 
-    // 2. Create the new companion.
+    // 2. Create the new companion. Personality usually lives in the meta
+    // store (each companion's `shared_personality:<id>` slot written by the
+    // personality sync), not the companion row, so read it from both places.
     let now = chrono::Utc::now().timestamp_millis();
-    state.store.register_companion(&req.new_id, &req.new_name, source.personality.as_deref(), now)?;
+    let personality = personality_setting(state, source_id)
+        .or_else(|| source.personality.clone())
+        .unwrap_or_default();
+    state.store.register_companion(&req.new_id, &req.new_name, Some(&personality), now)?;
+    copy_personality(state, source_id, &req.new_id, now);
 
     // 3. Copy chat history if requested. Turns keep their timestamps, device,
     // and sequence, but get fresh ids under the new companion: the old ids
@@ -239,6 +245,44 @@ fn duplicate(
     }
 
     Ok(())
+}
+
+/// The source companion's personality as one editable string. The value the
+/// user edits lives in the meta slot `shared_personality:<id>` (the default
+/// companion keeps the historical bare key), stored as a JSON
+/// `PersonalitySetting`; the companion row's column is a fallback. `None`
+/// when the source set nothing.
+fn personality_setting(state: &Arc<AppState>, companion_id: &str) -> Option<String> {
+    let key = if companion_id == etern_core::DEFAULT_COMPANION_ID {
+        "shared_personality".to_string()
+    } else {
+        format!("shared_personality:{companion_id}")
+    };
+    let raw = state.store.get_meta(&key).ok()??;
+    let setting: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let value = setting.get("value")?.as_str()?.to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+/// Copies the source companion's personality meta slot onto the duplicate,
+/// stamped with [now] so the copy wins over anything stale the clients may
+/// still be holding.
+fn copy_personality(
+    state: &Arc<AppState>,
+    source_id: &str,
+    new_id: &str,
+    now: i64,
+) -> Option<()> {
+    let value = personality_setting(state, source_id)?;
+    let key = format!("shared_personality:{new_id}");
+    let encoded = serde_json::json!({ "value": value, "updated_at": now }).to_string();
+    match state.store.set_meta(&key, &encoded) {
+        Ok(()) => Some(()),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not copy personality meta to the duplicate");
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -392,6 +436,34 @@ mod tests {
         let default_root = crate::memory_api::memory_root(&state.cfg.tool_root, None);
         let default_memory = etern_core::MemoryStore::new(&default_root).unwrap().read().unwrap();
         assert_eq!(default_memory, "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn duplicate_copies_the_personality_meta_slot() {
+        let dir = temp_dir("dup-personality");
+        let state = state(None, &dir);
+        seed_companion(&state, "old");
+        // personality sync for a non-default companion lands in the meta slot
+        let stored = serde_json::json!({ "value": "playful and fierce", "updated_at": 1737000000000i64 }).to_string();
+        state.store.set_meta("shared_personality:old", &stored).unwrap();
+
+        let (status, _) = post(
+            crate::companions_api::routes().with_state(state.clone()),
+            "/etern/companions/old/duplicate",
+            serde_json::json!({
+                "new_id": "new", "new_name": "New", "copy_memory": false, "copy_chat": false
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let copied = state.store.get_meta("shared_personality:new").unwrap().expect("meta copied");
+        let setting: serde_json::Value = serde_json::from_str(&copied).unwrap();
+        assert_eq!(setting["value"], "playful and fierce");
+        // The stamp must beat anything stale the clients hold.
+        assert!(setting["updated_at"].as_i64().unwrap() >= 1737000000000);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

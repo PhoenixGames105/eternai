@@ -245,6 +245,38 @@ class GatewayClient(private val prefs: Prefs) {
         return get("/etern/companions", device)
     }
 
+    /**
+     * Asks the gateway to duplicate a companion: personality (from its meta
+     * slot), and optionally its transcript and memory. Used by the phone's
+     * duplicate flow so a phone-created copy carries the source's history to
+     * the desktop the way a desktop duplicate does.
+     */
+    fun duplicateCompanion(
+        sourceId: String,
+        newId: String,
+        newName: String,
+        copyMemory: Boolean,
+        copyChat: Boolean,
+    ): Boolean {
+        val device = prefs.device
+            ?: throw GatewayException(message = "not paired")
+        val body = JSONObject()
+            .put("new_id", newId)
+            .put("new_name", newName)
+            .put("copy_memory", copyMemory)
+            .put("copy_chat", copyChat)
+            .toString()
+        try {
+            post("/etern/companions/${java.net.URLEncoder.encode(sourceId, "UTF-8")}/duplicate", device, body)
+            return true
+        } catch (e: GatewayException) {
+            // The id already existing locally is fine: the row is there, and a
+            // later publish turns it into a plain rename.
+            if (e.message?.contains("already exists") == true) return true
+            throw e
+        }
+    }
+
     // -- shared model settings -------------------------------------------------
 
     /** The shared high-power settings (context cap, thinking, effort). */

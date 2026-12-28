@@ -150,6 +150,7 @@ fun ChatScreen(vm: ChatViewModel) {
             onCompanionChanged = { vm.refreshCompanionName() },
             onSelect = { vm.switchCompanion(it) },
             onPublish = { id, name, personality -> vm.publishCompanion(id, name, personality) },
+            onDuplicate = { sourceId, id, name, copyMemory -> vm.duplicateCompanion(sourceId, id, name, copyMemory) },
             onOpen = { vm.syncCompanionsFromGateway() },
             onDelete = { id -> vm.deleteCompanion(id) },
         )
