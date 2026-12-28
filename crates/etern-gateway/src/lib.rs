@@ -42,6 +42,7 @@ mod health;
 mod image_api;
 mod imagegen;
 mod image_settings;
+mod settings_api;
 mod journal;
 mod journal_api;
 pub mod memory_api;
@@ -333,6 +334,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .merge(pairing_api::routes())
         .merge(image_api::routes())
         .merge(companions_api::routes())
+        .merge(settings_api::routes())
         .with_state(state)
 }
 
@@ -996,6 +998,7 @@ mod tests {
                 "/etern/image-settings",
                 get(handle_image_settings).put(handle_set_image_settings),
             )
+            .route("/etern/settings", axum::routing::get(crate::settings_api::get_shared).put(crate::settings_api::put_shared))
             .with_state(state)
     }
 
@@ -1354,6 +1357,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn shared_settings_round_trip_through_the_api() {
+        let state = test_state(None);
+        let want = json!({
+            "context_cap": 131072,
+            "thinking": "on",
+            "effort": "high"
+        });
+        let response = app(state.clone())
+            .oneshot(
+                Request::put("/etern/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(want.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app(state)
+            .oneshot(Request::get("/etern/settings").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), want);
+    }
+
+    #[tokio::test]
+    async fn shared_settings_reject_out_of_range_values() {
+        let state = test_state(Some("s3cret"));
+        let response = app(state)
+            .oneshot(
+                Request::put("/etern/settings")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer s3cret")
+                    .body(Body::from(json!({"context_cap": 999999}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
