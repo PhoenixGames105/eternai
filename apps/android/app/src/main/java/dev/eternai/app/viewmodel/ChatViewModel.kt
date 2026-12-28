@@ -1873,10 +1873,22 @@ internal fun highPowerContext(nCtx: Long): Long =
  * unset) narrows the window the engine's `n_ctx` would otherwise allow, so a
  * user who runs a smaller `-c` or wants shorter prompts does not have to
  * guess at the edge.
+ *
+ * The cap carries the same 20% headroom as the desktop's trim: a window cut
+ * right at the limit is pushed back over by the injected personality block
+ * and one exchange, and the engine then re-reads its whole prompt on every
+ * message. Trimming 20% below the cap keeps several exchanges between
+ * reloads.
  */
+internal const val HIGH_POWER_TRIM_HEADROOM = 0.8
+
 internal fun cappedHighPowerContext(nCtx: Long, capTokens: Int): Long {
     val ctx = highPowerContext(nCtx)
-    return if (capTokens > 0) minOf(ctx, capTokens.toLong()) else ctx
+    return if (capTokens > 0) {
+        minOf(ctx, (capTokens.toLong() * HIGH_POWER_TRIM_HEADROOM).toLong())
+    } else {
+        ctx
+    }
 }
 
 /**

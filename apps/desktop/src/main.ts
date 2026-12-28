@@ -1206,9 +1206,12 @@ function storedContextSize(): number {
  * with 20% of the cap held back as headroom (`TRIM_HEADROOM`) for the
  * injected system, personality, and tool blocks and the next exchange.
  *
- * A rough char/4 token estimate is enough to keep a long session from
- * outrunning the server's window; the visible transcript keeps everything.
- * Returns the kept messages, always keeping the newest user message.
+ * Token counts are estimated at `CHARS_PER_TOKEN` chars per token, a value
+ * deliberately below the common ~4: measured against this model's real
+ * tokenizer, English text runs closer to ~3.1 chars/token, so a /4 estimate
+ * silently sends 30% more tokens than it thinks. The visible transcript
+ * keeps everything; only the sent window is trimmed. Always keeps the
+ * newest user message.
  *
  * Without the headroom, trimming to the cap alone leaves the window sitting
  * right at the limit: injected blocks plus one exchange push it back over,
@@ -1216,12 +1219,13 @@ function storedContextSize(): number {
  * headroom buys several messages between reloads.
  */
 const TRIM_HEADROOM = 0.2;
+const CHARS_PER_TOKEN = 3;
 
 function trimHistoryToTokens(
   messages: ChatMessage[],
   capTokens: number,
 ): ChatMessage[] {
-  const budget = capTokens * 4 * (1 - TRIM_HEADROOM);
+  const budget = capTokens * CHARS_PER_TOKEN * (1 - TRIM_HEADROOM);
   let chars = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
     chars += messages[i].content.length;

@@ -28,7 +28,9 @@ class HighPowerContextTest {
 
     @Test
     fun aStoredCapNarrowsTheWindow() {
-        assertEquals(65_536L, cappedHighPowerContext(262_144, 65_536))
+        // The cap carries 20% headroom so injected blocks plus the next
+        // exchange cannot push the window over the limit mid-message.
+        assertEquals(52_428L, cappedHighPowerContext(262_144, 65_536))
     }
 
     @Test
