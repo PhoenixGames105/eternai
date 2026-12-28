@@ -184,6 +184,16 @@ fn update(
 
 fn delete(state: &Arc<AppState>, id: &str) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
     let turns = state.store.delete_companion(id)?;
+    // Drop the companion's personality slot and duplicate marker too, or the
+    // next client that touches the id would resurrect stale data.
+    let persona_key = if id == etern_core::DEFAULT_COMPANION_ID {
+        None
+    } else {
+        Some(format!("shared_personality:{id}"))
+    };
+    for key in persona_key.into_iter().chain([format!("duplicated_from:{id}")]) {
+        let _ = state.store.delete_meta(&key);
+    }
     Ok(turns)
 }
 
@@ -198,22 +208,42 @@ fn duplicate(
         .companion_by_id(source_id)?
         .ok_or_else(|| format!("companion {source_id} not found"))?;
 
-    // 2. Create the new companion. Personality usually lives in the meta
-    // store (each companion's `shared_personality:<id>` slot written by the
-    // personality sync), not the companion row, so read it from both places.
+    // 2. Create the new companion, or repair one that already exists (e.g. a
+    // phone that published the id with an empty personality before asking for
+    // the duplicate — refusing there would silently skip the copy entirely).
+    // Personality usually lives in the meta store (each companion's
+    // `shared_personality:<id>` slot written by the personality sync), not
+    // the companion row, so read it from both places.
     let now = chrono::Utc::now().timestamp_millis();
     let personality = personality_setting(state, source_id)
         .or_else(|| source.personality.clone())
         .unwrap_or_default();
-    state.store.register_companion(&req.new_id, &req.new_name, Some(&personality), now)?;
+    let existing = state.store.companion_by_id(&req.new_id)?;
+    match existing {
+        Some(_) => {
+            // Adopt the requested name and backfill the personality.
+            state.store.update_companion(&req.new_id, Some(&req.new_name), Some(&personality))?;
+        }
+        None => {
+            state
+                .store
+                .register_companion(&req.new_id, &req.new_name, Some(&personality), now)?;
+        }
+    }
     copy_personality(state, source_id, &req.new_id, now);
+
+    // A marker so a repeated duplicate of the same id does not stack copies
+    // of the transcript (the copied turns carry fresh ids, so nothing else
+    // can tell them apart afterwards).
+    let marker = format!("duplicated_from:{}", req.new_id);
+    let already = state.store.get_meta(&marker).ok().flatten().is_some();
 
     // 3. Copy chat history if requested. Turns keep their timestamps, device,
     // and sequence, but get fresh ids under the new companion: the old ids
     // stay bound to the source (a phone replaying them must not land here),
     // and sequence uniqueness is per (device, companion), so the copies cannot
     // collide with anything either companion already has.
-    if req.copy_chat {
+    if req.copy_chat && !already {
         let turns = state.store.latest_conversation_turns_for_companion(10_000, source_id)?;
         for turn in turns {
             let copy = etern_core::Turn {
@@ -229,6 +259,7 @@ fn duplicate(
             };
             state.store.insert_turn(&copy)?;
         }
+        let _ = state.store.set_meta(&marker, &source_id.to_string());
     }
 
     // 4. Copy memory if requested. Memory lives at `<root>/memory/MEMORY.md`;
@@ -464,6 +495,63 @@ mod tests {
         assert_eq!(setting["value"], "playful and fierce");
         // The stamp must beat anything stale the clients hold.
         assert!(setting["updated_at"].as_i64().unwrap() >= 1737000000000);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn duplicate_repairs_an_existing_target_instead_of_refusing() {
+        let dir = temp_dir("dup-repair");
+        let state = state(None, &dir);
+        seed_companion(&state, "old");
+        let stored = serde_json::json!({ "value": "playful", "updated_at": 1i64 }).to_string();
+        state.store.set_meta("shared_personality:old", &stored).unwrap();
+        // A turn under the source for the transcript copy to carry over.
+        let source = Turn {
+            id: TurnId::now_v7(),
+            ts: 1_737_000_000_000,
+            kind: TurnKind::Chat,
+            engine: EngineKind::Llama,
+            model: "big".into(),
+            device_id: "desktop".into(),
+            seq: 1,
+            companion_id: "old".into(),
+            messages: vec![Message::user("a memory of yours")],
+        };
+        state.store.insert_turn(&source).unwrap();
+        // The phone published an empty "new" row before asking to duplicate.
+        state.store.register_companion("new", "placeholder", None, 0).unwrap();
+
+        let (status, _) = post(
+            crate::companions_api::routes().with_state(state.clone()),
+            "/etern/companions/old/duplicate",
+            serde_json::json!({
+                "new_id": "new", "new_name": "New", "copy_memory": false, "copy_chat": true
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let turns = state.store.all_turns().unwrap();
+        assert_eq!(turns.len(), 2, "the copy plus the original");
+        let copied = state.store.latest_conversation_turns_for_companion(10, "new").unwrap();
+        assert_eq!(copied.len(), 1);
+        let setting: serde_json::Value =
+            serde_json::from_str(&state.store.get_meta("shared_personality:new").unwrap().unwrap()).unwrap();
+        assert_eq!(setting["value"], "playful");
+
+        // A second duplicate of the same id must not stack another transcript.
+        let (status, _) = post(
+            crate::companions_api::routes().with_state(state.clone()),
+            "/etern/companions/old/duplicate",
+            serde_json::json!({
+                "new_id": "new", "new_name": "New", "copy_memory": false, "copy_chat": true
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let turns = state.store.all_turns().unwrap();
+        assert_eq!(turns.len(), 2, "no stacked transcript copies");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

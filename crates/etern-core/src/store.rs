@@ -650,12 +650,22 @@ impl Store {
     /// Updates a companion's name and/or personality. Returns `false` if the companion doesn't exist.
     pub fn update_companion(&self, id: &str, name: Option<&str>, personality: Option<&str>) -> CoreResult<bool> {
         let conn = self.lock();
-        let current = match self.companion_by_id(id)? {
-            Some(c) => c,
+        // Read the current row through the held connection: companion_by_id
+        // takes the same (non-reentrant) mutex, so calling it here would
+        // deadlock.
+        let current = conn
+            .query_row(
+                "SELECT name, personality FROM companions WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        let (current_name, current_personality) = match current {
+            Some(pair) => pair,
             None => return Ok(false),
         };
-        let new_name = name.unwrap_or(&current.name);
-        let new_personality = personality.or(current.personality.as_deref());
+        let new_name = name.unwrap_or(&current_name);
+        let new_personality = personality.or(current_personality.as_deref());
         conn.execute(
             "UPDATE companions SET name = ?1, personality = ?2 WHERE id = ?3",
             params![new_name, new_personality, id],
