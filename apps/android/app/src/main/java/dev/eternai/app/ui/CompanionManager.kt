@@ -13,6 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import dev.eternai.app.data.CompanionRegistry
 import dev.eternai.app.data.Prefs
 
@@ -30,12 +31,25 @@ fun CompanionManagerSheet(
     onCompanionChanged: () -> Unit,
     onSelect: (String) -> Unit,
     onPublish: (id: String, name: String, personality: String) -> Unit = { _, _, _ -> },
+    /** Reconciles the local list with the gateway's before the user acts. */
+    onOpen: () -> Unit = {},
+    /** Deletes the companion on the gateway; the registry edit is local. */
+    onDelete: (id: String) -> Unit = {},
 ) {
     var companions by remember { mutableStateOf(registry.list()) }
     var activeId by remember { mutableStateOf(registry.activeId(prefs)) }
     var showCreateForm by remember { mutableStateOf(false) }
     var showRenameForm by remember { mutableStateOf<CompanionRegistry.CompanionInfo?>(null) }
     var showDuplicateForm by remember { mutableStateOf<CompanionRegistry.CompanionInfo?>(null) }
+
+    // Pull the gateway's view once on open, then repaint the list when that
+    // pull settles so a desktop-side create/delete shows up without a reopen.
+    LaunchedEffect(Unit) {
+        onOpen()
+        delay(1500)
+        companions = registry.list()
+        activeId = registry.activeId(prefs)
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -65,6 +79,11 @@ fun CompanionManagerSheet(
                             {
                                 registry.delete(prefs, companion)
                                 companions = registry.list()
+                                if (activeId == companion.id) activeId = registry.activeId(prefs)
+                                // Gateway delete and, if needed, the context
+                                // fallback run in the background.
+                                onDelete(companion.id)
+                                onCompanionChanged()
                             }
                         },
                     )

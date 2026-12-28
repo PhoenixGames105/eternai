@@ -10,6 +10,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.eternai.app.EternApplication
 import dev.eternai.app.data.EdgeBackend
+import dev.eternai.app.data.CompanionRegistry
 import dev.eternai.app.data.ImageGenerationSettings
 import dev.eternai.app.data.Prefs
 import dev.eternai.app.data.RemoteThinking
@@ -217,22 +218,132 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private fun companionNameFor(id: String): String =
         eternApp.companions.list().firstOrNull { it.id == id }?.name ?: ""
 
-    /**
-     * Pushes a companion created on this device so the desktop sees it.
-     * A conflict (id already known on the desktop) just re-points the name/
-     * personality there. Best-effort: an offline phone keeps working, and the
-     * companion row appears on the desktop as soon as its first turn syncs.
-     */
     fun publishCompanion(id: String, name: String, personality: String) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 eternApp.gateway.upsertCompanion(id, name, personality)
+                eternApp.companions.markRegistered(setOf(id))
             } catch (e: Exception) {
                 // Offline is normal here; the companion also surfaces on the
                 // desktop once its first turn syncs, so this is only a notice.
                 _ui.update {
                     it.copy(notice = "companion saved on this phone; the desktop will pick it up when it is reachable")
                 }
+            }
+        }
+    }
+
+    /**
+     * Removes a companion from the gateway and, if it was active, rebuilds
+     * the context on the default. The local registry removal is the caller's
+     * (the manager sheet does it synchronously so its list repaints at once);
+     * this half only reaches the network and the live context. Best-effort
+     * against the gateway — an unreachable desktop must not block anything.
+     */
+    fun deleteCompanion(id: String) {
+        val wasActive = localContext.activeId == id
+        if (!prefs.paired) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                eternApp.gateway.deleteCompanion(id)
+            } catch (e: Exception) {
+                // Offline: the desktop reconciles its own rows when it reloads.
+            }
+            if (wasActive) {
+                eternApp.switchCompanion(CompanionRegistry.DEFAULT_ID)
+                _ui.update {
+                    it.copy(
+                        companionName = companionNameFor(localContext.activeId),
+                        personality = prefs.personalityFor(localContext.activeId),
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Pulls the gateway's companion list and reconciles the local registry:
+     * remotely deleted companions go away with their local data, desktop-created
+     * companions appear here. Silent no-op while unpaired or offline.
+     */
+    fun syncCompanionsFromGateway() {
+        if (!prefs.paired) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val arr = org.json.JSONArray(eternApp.gateway.listCompanions())
+                val remote = (0 until arr.length()).map { i ->
+                    val o = arr.getJSONObject(i)
+                    CompanionRegistry.CompanionInfo(
+                        o.optString("id", "default"),
+                        o.optString("name", "Default"),
+                        o.optString("personality", ""),
+                        registered = true,
+                    )
+                }
+                val removed = eternApp.companions.applyGatewayList(remote)
+                if (removed.isNotEmpty()) {
+                    // A remotely deleted companion must not stay pointed at by
+                    // prefs once its directory is gone.
+                    if (removed.contains(prefs.activeCompanionId)) {
+                        prefs.activeCompanionId = CompanionRegistry.DEFAULT_ID
+                    }
+                    if (removed.contains(localContext.activeId)) {
+                        eternApp.switchCompanion(CompanionRegistry.DEFAULT_ID)
+                        _ui.update {
+                            it.copy(
+                                companionName = companionNameFor(localContext.activeId),
+                                notice = "A companion was deleted on the desktop.",
+                            )
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                // Offline or unpaired; the local registry stays as-is.
+            }
+        }
+    }
+
+    /**
+     * Pulls the shared high-power settings (context cap, thinking, effort)
+     * from the gateway and applies them to the local prefs, so a change on
+     * the desktop lands here. Silent no-op while unpaired or offline; the
+     * local prefs keep the last known values either way.
+     */
+    fun refreshSharedSettings() {
+        if (!prefs.paired) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val obj = org.json.JSONObject(eternApp.gateway.getSharedSettings())
+                prefs.highPowerContextCap = obj.optInt("context_cap", 0)
+                prefs.remoteThinking = obj.optString("thinking", "")
+                prefs.remoteReasoningEffort = obj.optString("effort", "")
+                _ui.update {
+                    it.copy(
+                        highPowerCtxCap = prefs.highPowerContextCap,
+                        remoteThinking = prefs.remoteThinking,
+                        remoteReasoningEffort = prefs.remoteReasoningEffort,
+                    )
+                }
+            } catch (e: Exception) {
+                // Offline; the local copy stays in effect.
+            }
+        }
+    }
+
+    /**
+     * Pushes the local copies of the shared settings to the gateway, used
+     * whenever a control here changes them. Best-effort: an unreachable
+     * desktop keeps the local value and a later desktop push pulls it back.
+     */
+    fun pushSharedSettings() {
+        if (!prefs.paired) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                eternApp.gateway.putSharedSettings(
+                    prefs.highPowerContextCap,
+                    prefs.remoteThinking,
+                    prefs.remoteReasoningEffort,
+                )
             }
         }
     }
@@ -343,6 +454,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val journalLoading: Boolean = false,
         /** Name of the entry currently open in the reader, if any. */
         val journalOpen: String? = null,
+        /** Journal category filter: "" (all), "daily", or "sync". */
+        val journalKindFilter: String = "",
         val journalContent: String? = null,
         val memoryLoading: Boolean = false,
         val memorySaving: Boolean = false,
@@ -646,7 +759,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (!enabled) voiceOutput.stop()
     }
 
-    fun showModelPicker() = _ui.update { it.copy(showModels = true, notice = null) }
+    fun showModelPicker() {
+        _ui.update { it.copy(showModels = true, notice = null) }
+        // The settings sheet shows the shared knobs; pick up any desktop-side
+        // change while it is open.
+        refreshSharedSettings()
+    }
 
     fun hideModelPicker() = _ui.update { it.copy(showModels = false) }
 
@@ -1092,6 +1210,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val v = if (mode in RemoteThinking.MODES) mode else RemoteThinking.DEFAULT_MODE
         prefs.remoteThinking = v
         _ui.update { it.copy(remoteThinking = v) }
+        pushSharedSettings()
     }
 
     /** Chooses the desktop model's `reasoning_effort`; "" keeps the template default. */
@@ -1099,12 +1218,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val v = if (effort in RemoteThinking.EFFORTS) effort else RemoteThinking.DEFAULT_EFFORT
         prefs.remoteReasoningEffort = v
         _ui.update { it.copy(remoteReasoningEffort = v) }
+        pushSharedSettings()
     }
 
     /** Caps the high-power prompt window; 0 follows the engine's `n_ctx`. */
     fun setHighPowerCtxCap(tokens: Int) {
         prefs.highPowerContextCap = tokens
         _ui.update { it.copy(highPowerCtxCap = prefs.highPowerContextCap) }
+        pushSharedSettings()
     }
 
     /**
@@ -1394,6 +1515,16 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             openJournalEntry(name)
         }
+    }
+
+    /**
+     * The journal category chip currently selected: "" (all), "daily"
+     * (the desktop's day summaries), or "sync" (edge-session digests written
+     * when the phone was away). Filtering is view state only; nothing on the
+     * gateway changes.
+     */
+    fun setJournalKindFilter(kind: String) {
+        _ui.update { it.copy(journalKindFilter = kind, journalOpen = null, journalContent = null) }
     }
 
     fun showServerLog() = _ui.update { it.copy(showServerLog = true, notice = null) }

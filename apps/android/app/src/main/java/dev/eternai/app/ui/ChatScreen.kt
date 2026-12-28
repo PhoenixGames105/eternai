@@ -150,6 +150,8 @@ fun ChatScreen(vm: ChatViewModel) {
             onCompanionChanged = { vm.refreshCompanionName() },
             onSelect = { vm.switchCompanion(it) },
             onPublish = { id, name, personality -> vm.publishCompanion(id, name, personality) },
+            onOpen = { vm.syncCompanionsFromGateway() },
+            onDelete = { id -> vm.deleteCompanion(id) },
         )
     }
 
@@ -1503,15 +1505,37 @@ private fun MemorySection(vm: ChatViewModel, ui: ChatViewModel.UiState) {
     }
 }
 
+/** One journal display category; matches the gateway's filename classifier. */
+private data class JournalCategory(val kind: String, val title: String, val icon: String)
+
+@Composable
+private fun JournalFilterChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = { Text(label) },
+    )
+}
+
 /**
- * Browses the desktop's Journal folder: entries newest-first, tap to read,
- * long-press or the trash icon to delete (with confirmation).
+ * Browses the desktop's Journal folder: entries newest-first, grouped by
+ * category (daily summaries vs the phone's edge-session digests), tap to
+ * read, the trash icon to delete (with confirmation).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun JournalSheet(vm: ChatViewModel) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     var confirmDelete by remember { mutableStateOf<String?>(null) }
+
+    // The gateway classifies each digest: "daily" (the desktop's day
+    // summaries), "sync" (what the phone wrote while it was away), or
+    // anything else hand-made. The chips filter, the section headers group.
+    val journalCategories = listOf(
+        JournalCategory("daily", "Daily summaries", "\uD83D\uDCC5"),
+        JournalCategory("sync", "Phone sessions", "\uD83D\uDCF1"),
+        JournalCategory("other", "Other", "\uD83D\uDCDD"),
+    )
 
     ModalBottomSheet(onDismissRequest = { vm.hideJournal() }) {
         Column(
@@ -1527,72 +1551,101 @@ private fun JournalSheet(vm: ChatViewModel) {
                 Text("Journal", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                 TextButton(onClick = { vm.refreshJournal() }) { Text("Refresh") }
             }
-            val files = ui.journalFiles
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                JournalFilterChip("All", ui.journalKindFilter == "", onClick = { vm.setJournalKindFilter("") })
+                journalCategories.take(2).forEach { cat ->
+                    JournalFilterChip(
+                        cat.title,
+                        selected = ui.journalKindFilter == cat.kind,
+                        onClick = { vm.setJournalKindFilter(cat.kind) },
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            val visibleFiles = ui.journalFiles?.let { all ->
+                if (ui.journalKindFilter.isEmpty()) {
+                    all
+                } else {
+                    all.filter { it.kind == ui.journalKindFilter }
+                }
+            }
             when {
-                ui.journalLoading && files == null -> {
+                ui.journalLoading && visibleFiles == null -> {
                     Spacer(Modifier.height(8.dp))
                     Text("Loading entries…", style = MaterialTheme.typography.bodySmall)
                 }
-                files == null -> Text(
+                visibleFiles == null -> Text(
                     "Pair with the desktop gateway to browse the journal.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                files.isEmpty() -> Text(
-                    "No journal entries yet.",
+                visibleFiles.isEmpty() -> Text(
+                    if (ui.journalKindFilter.isEmpty()) "No journal entries yet."
+                    else "No entries in this category yet.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                else -> files.forEach { file ->
-                    val open = ui.journalOpen == file.name
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(
-                            Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { vm.toggleJournalEntry(file.name) },
-                        ) {
-                            Text(
-                                file.name,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = if (open) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
-                                },
-                            )
-                            Text(
-                                file.kind + " · " + file.sizeBytes.toString() + " B",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        IconButton(onClick = { confirmDelete = file.name }) {
-                            Icon(
-                                Icons.Filled.Delete,
-                                contentDescription = "Delete " + file.name,
-                                tint = MaterialTheme.colorScheme.error,
-                            )
-                        }
-                    }
-                    if (open) {
-                        Card(
-                            shape = RoundedCornerShape(10.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 8.dp),
-                        ) {
-                            Text(
-                                ui.journalContent ?: "…",
-                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                modifier = Modifier.padding(12.dp),
-                            )
+                else -> journalCategories.forEach { cat ->
+                    val files = visibleFiles.filter { it.kind == cat.kind }
+                    if (files.isNotEmpty()) {
+                        Text(
+                            "${cat.icon}  ${cat.title} (${files.size})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(top = 10.dp, bottom = 4.dp),
+                        )
+                        files.forEach { file ->
+                            val open = ui.journalOpen == file.name
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(
+                                    Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { vm.toggleJournalEntry(file.name) },
+                                ) {
+                                    Text(
+                                        file.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = if (open) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        },
+                                    )
+                                    Text(
+                                        file.kind + " · " + file.sizeBytes.toString() + " B",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                IconButton(onClick = { confirmDelete = file.name }) {
+                                    Icon(
+                                        Icons.Filled.Delete,
+                                        contentDescription = "Delete " + file.name,
+                                        tint = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            }
+                            if (open) {
+                                Card(
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 8.dp),
+                                ) {
+                                    Text(
+                                        ui.journalContent ?: "…",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                        modifier = Modifier.padding(12.dp),
+                                    )
+                                }
+                            }
                         }
                     }
                 }

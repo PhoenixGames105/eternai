@@ -213,6 +213,62 @@ class GatewayClient(private val prefs: Prefs) {
         }
     }
 
+    /**
+     * Removes a companion from the desktop, mirroring a local deletion.
+     * Deleting something the gateway never heard of is not an error — the
+     * end state the caller wants is simply already true.
+     */
+    fun deleteCompanion(id: String): Boolean {
+        val device = prefs.device
+            ?: throw GatewayException(message = "not paired")
+        val (_, c) = client()
+        try {
+            execute(
+                c,
+                Request.Builder()
+                    .url(baseUrl() + "/etern/companions/" + java.net.URLEncoder.encode(id, "UTF-8"))
+                    .header("authorization", "Bearer ${device.token}")
+                    .delete()
+                    .build(),
+            )
+            return true
+        } catch (e: GatewayException) {
+            if (e.message?.contains("not found") == true) return true
+            throw e
+        }
+    }
+
+    /** The companion list as stored on the gateway, for pull-based sync. */
+    fun listCompanions(): String {
+        val device = prefs.device
+            ?: throw GatewayException(message = "not paired")
+        return get("/etern/companions", device)
+    }
+
+    // -- shared model settings -------------------------------------------------
+
+    /** The shared high-power settings (context cap, thinking, effort). */
+    fun getSharedSettings(): String {
+        val device = prefs.device
+            ?: throw GatewayException(message = "not paired")
+        return get("/etern/settings", device)
+    }
+
+    /** Pushes the shared high-power settings; last write wins. */
+    fun putSharedSettings(contextCap: Int, thinking: String, effort: String): String {
+        val device = prefs.device
+            ?: throw GatewayException(message = "not paired")
+        return put(
+            "/etern/settings",
+            device,
+            JSONObject()
+                .put("context_cap", contextCap)
+                .put("thinking", thinking)
+                .put("effort", effort)
+                .toString(),
+        )
+    }
+
     // -- memory editor ---------------------------------------------------------
 
     /** `MEMORY.md` and its token count for one companion. */

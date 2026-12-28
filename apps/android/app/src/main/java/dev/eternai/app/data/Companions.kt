@@ -27,6 +27,13 @@ class CompanionRegistry(private val dir: File) {
         val id: String,
         var name: String,
         var personality: String,
+        /**
+         * True once the companion is known to the gateway (published from the
+         * phone or seen in a gateway list). Only these are removed when a
+         * gateway pull finds them gone — a companion created while offline
+         * must not be mistaken for a remotely deleted one.
+         */
+        val registered: Boolean = false,
     )
 
     private val registryFile = File(dir, "companions.json")
@@ -39,7 +46,12 @@ class CompanionRegistry(private val dir: File) {
             val arr = JSONArray(file.readText())
             (0 until arr.length()).map { i ->
                 val o = arr.getJSONObject(i)
-                CompanionInfo(o.optString("id", "default"), o.optString("name", "Default"), o.optString("personality", ""))
+                CompanionInfo(
+                    o.optString("id", "default"),
+                    o.optString("name", "Default"),
+                    o.optString("personality", ""),
+                    o.optBoolean("registered", false),
+                )
             }
         } catch (e: Exception) {
             listOf(legacyDefault())
@@ -99,6 +111,40 @@ class CompanionRegistry(private val dir: File) {
     }
 
     /**
+     * Reconciles with what the gateway reports. A local companion the desktop
+     * has seen (registered) but that is missing from the gateway list was
+     * remotely deleted: it goes away here too, files included. Gateway-only
+     * companions are added so a desktop-created companion shows up on the
+     * phone. Local companions never seen by the gateway — created while
+     * offline — are kept untouched. Returns the ids removed remotely.
+     */
+    fun applyGatewayList(remote: List<CompanionInfo>): Set<String> {
+        val remoteIds = remote.map { it.id }.toSet()
+        val local = list()
+        val removedIds = local
+            .filter { it.registered && it.id != DEFAULT_ID && it.id !in remoteIds }
+            .map { it.id }
+            .toSet()
+        removedIds.forEach { companionDir(it).deleteRecursively() }
+        val kept = local.filterNot { it.id in removedIds }
+        // A kept companion the gateway now also knows flips to registered.
+        val merged = kept.map { if (it.id in remoteIds) it.copy(registered = true) else it }
+        val additions = remote.filter { r -> merged.none { it.id == r.id } }
+        registryFile.writeText((merged + additions).toJson())
+        return removedIds
+    }
+
+    /**
+     * Marks a companion as known to the gateway after a successful publish or
+     * a list pull that included it, so pull-driven removals only ever touch
+     * companions the desktop has actually seen.
+     */
+    fun markRegistered(ids: Set<String>) {
+        val mutable = list().map { if (it.id in ids && !it.registered) it.copy(registered = true) else it }
+        registryFile.writeText(mutable.toJson())
+    }
+
+    /**
      * Removes a companion and its data directory. The default companion can
      * never be removed.
      */
@@ -133,6 +179,7 @@ class CompanionRegistry(private val dir: File) {
         forEach { c ->
             arr.put(JSONObject().apply {
                 put("id", c.id); put("name", c.name); put("personality", c.personality)
+                put("registered", c.registered)
             })
         }
         return arr.toString(2)
