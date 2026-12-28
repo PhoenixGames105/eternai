@@ -488,6 +488,53 @@ async fn journal_delete(conn: Conn, name: String) -> Result<Value, String> {
     Ok(value)
 }
 
+// -- shared settings ---------------------------------------------------------
+
+/// Reads the shared high-power settings (context cap, thinking, effort) that
+/// both apps follow. The gateway answers with defaults when nothing is stored.
+#[tauri::command]
+async fn settings_get(conn: Conn) -> Result<Value, String> {
+    let resp = conn
+        .request(reqwest::Method::GET, "/etern/settings")
+        .send()
+        .await
+        .map_err(|e| format!("gateway unreachable: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("bad settings response: {e}"))?;
+    Ok(resp)
+}
+
+/// Replaces the shared high-power settings.
+#[tauri::command]
+async fn settings_set(
+    conn: Conn,
+    context_cap: u32,
+    thinking: String,
+    effort: String,
+) -> Result<Value, String> {
+    let body = json!({ "context_cap": context_cap, "thinking": thinking, "effort": effort });
+    let resp = conn
+        .request(reqwest::Method::PUT, "/etern/settings")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("gateway unreachable: {e}"))?;
+    let status = resp.status();
+    let value: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("bad settings response: {e}"))?;
+    if !status.is_success() {
+        let message = value
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("gateway rejected the settings write");
+        return Err(format!("{status}: {message}"));
+    }
+    Ok(value)
+}
+
 // -- memory editor -----------------------------------------------------------
 
 #[tauri::command]
@@ -1007,6 +1054,8 @@ pub fn run() {
             companions_rename,
             companions_delete,
             companions_duplicate,
+            settings_get,
+            settings_set,
             chat_history,
             chat_send,
             chat_cancel,

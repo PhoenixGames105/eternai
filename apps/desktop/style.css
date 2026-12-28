@@ -476,6 +476,21 @@ button.ghost:hover {
   outline: 1px solid var(--accent);
 }
 
+.journal-list li.journal-category {
+  cursor: default;
+  margin-top: 10px;
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.journal-list li.journal-category:hover {
+  background: none;
+}
+
 .journal-list .j-name {
   font-size: 13px;
   color: var(--text);

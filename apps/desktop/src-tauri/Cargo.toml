@@ -1,6 +1,6 @@
 [package]
 name = "etern-desktop"
-version = "0.1.7"
+version = "0.1.8"
 description = "eternAI desktop companion"
 edition = "2021"
 license = "MIT"
@@ -37,3 +37,4 @@ base64 = "0.22"
 [dev-dependencies]
 # The end-to-end loop test drives a mock gateway over a real socket.
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+

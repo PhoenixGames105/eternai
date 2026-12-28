@@ -271,12 +271,18 @@ tabs.forEach((tab) =>
     }
     // Companions created on the phone only reach this list when refreshed.
     if (name === "settings" || name === "chat") void loadCompanions();
+    if (name === "settings") void refreshSharedSettings();
   }),
 );
 
 // Re-check the companion list whenever the window regains focus, so a
-// companion created on the phone shows up without a manual restart.
-window.addEventListener("focus", () => void loadCompanions());
+// companion created on the phone shows up without a manual restart. The
+// shared model settings refresh alongside: a change made on the phone
+// should land here without a restart either.
+window.addEventListener("focus", () => {
+  void loadCompanions();
+  void refreshSharedSettings();
+});
 
 // ---------------------------------------------------------------------------
 // Engine status chip (poll /health via the Rust shell)
@@ -884,6 +890,63 @@ let currentJournal: string | null = null;
 
 document.getElementById("journal-refresh")!.addEventListener("click", refreshJournal);
 
+/**
+ * Categories of the journal list, in display order. Names come from the
+ * gateway's filename classification: `sync-*` digests (conversation the phone
+ * had while offline) vs `YYYY-MM-DD` daily digests, with anything hand-written
+ * landing in "other".
+ */
+const JOURNAL_CATEGORIES: { kind: string; title: string }[] = [
+  { kind: "daily", title: "Daily summaries" },
+  { kind: "sync", title: "Phone (edge sessions)" },
+  { kind: "other", title: "Other" },
+];
+
+function journalEntryLi(f: JournalFile): HTMLLIElement {
+  const li = document.createElement("li");
+  const name = document.createElement("div");
+  name.className = "j-name";
+  const kind = document.createElement("span");
+  kind.className = "journal-kind";
+  kind.textContent = f.kind === "daily" ? "\u{1F4C5}" : "\u{1F4F1}";
+  name.appendChild(kind);
+  name.appendChild(document.createTextNode(f.name));
+  const meta = document.createElement("div");
+  meta.className = "j-meta";
+  const when = new Date(f.modified_ms).toLocaleString();
+  meta.textContent = `${f.kind} · ${f.size_bytes.toLocaleString()} B · ${when}`;
+  li.appendChild(name);
+  li.appendChild(meta);
+  li.addEventListener("click", () => {
+    journalList
+      .querySelectorAll("li.selected")
+      .forEach((x) => x.classList.remove("selected"));
+    li.classList.add("selected");
+    openJournal(f.name);
+  });
+  const del = document.createElement("button");
+  del.className = "ghost j-delete";
+  del.textContent = "Delete";
+  del.title = "Delete this journal entry permanently";
+  del.addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    if (!confirm(`Delete ${f.name}? This cannot be undone.`)) return;
+    try {
+      await invoke("journal_delete", { conn, name: f.name });
+      li.remove();
+      if (currentJournal === f.name) {
+        currentJournal = null;
+        readerTitle.textContent = "Select an entry";
+        readerBody.textContent = "";
+      }
+    } catch (err) {
+      alert(`Deleting ${f.name} failed: ${String(err)}`);
+    }
+  });
+  li.appendChild(del);
+  return li;
+}
+
 async function refreshJournal() {
   journalList.replaceChildren();
   try {
@@ -896,50 +959,20 @@ async function refreshJournal() {
       journalList.appendChild(li);
       return;
     }
-    res.files.forEach((f) => {
-      const li = document.createElement("li");
-      const name = document.createElement("div");
-      name.className = "j-name";
-      const kind = document.createElement("span");
-      kind.className = "journal-kind";
-      kind.textContent = f.kind === "daily" ? "\u{1F4C5}" : "\u{1F4F1}";
-      name.appendChild(kind);
-      name.appendChild(document.createTextNode(f.name));
-      const meta = document.createElement("div");
-      meta.className = "j-meta";
-      const when = new Date(f.modified_ms).toLocaleString();
-      meta.textContent = `${f.kind} · ${f.size_bytes.toLocaleString()} B · ${when}`;
-      li.appendChild(name);
-      li.appendChild(meta);
-      li.addEventListener("click", () => {
-        journalList
-          .querySelectorAll("li.selected")
-          .forEach((x) => x.classList.remove("selected"));
-        li.classList.add("selected");
-        openJournal(f.name);
-      });
-      const del = document.createElement("button");
-      del.className = "ghost j-delete";
-      del.textContent = "Delete";
-      del.title = "Delete this journal entry permanently";
-      del.addEventListener("click", async (ev) => {
-        ev.stopPropagation();
-        if (!confirm(`Delete ${f.name}? This cannot be undone.`)) return;
-        try {
-          await invoke("journal_delete", { conn, name: f.name });
-          li.remove();
-          if (currentJournal === f.name) {
-            currentJournal = null;
-            readerTitle.textContent = "Select an entry";
-            readerBody.textContent = "";
-          }
-        } catch (err) {
-          alert(`Deleting ${f.name} failed: ${String(err)}`);
-        }
-      });
-      li.appendChild(del);
-      journalList.appendChild(li);
+    JOURNAL_CATEGORIES.forEach((cat) => {
+      const files = res.files.filter((f) => f.kind === cat.kind);
+      if (!files.length) return;
+      const header = document.createElement("li");
+      header.className = "journal-category";
+      header.textContent = `${cat.title} (${files.length})`;
+      journalList.appendChild(header);
+      files.forEach((f) => journalList.appendChild(journalEntryLi(f)));
     });
+    // Anything unexpectedly new still gets shown, under its own kind.
+    const categorised = new Set(JOURNAL_CATEGORIES.map((c) => c.kind));
+    res.files
+      .filter((f) => !categorised.has(f.kind))
+      .forEach((f) => journalList.appendChild(journalEntryLi(f)));
   } catch (err) {
     const li = document.createElement("li");
     li.textContent = String(err);
@@ -1080,9 +1113,92 @@ function contextLabel(tokens: number): string {
 
 const CONTEXT_SIZE_KEY = "etern.contextSize";
 
+/**
+ * Shared high-power settings: the context cap and the reasoning knobs.
+ *
+ * These live on the gateway (`/etern/settings`) so both apps follow one
+ * copy. localStorage is a mirror only — it keeps the UI populated (and the
+ * send path working) while the gateway is unreachable, and a value saved
+ * there is pushed on the next save.
+ */
+interface SharedModelSettings {
+  context_cap: number;
+  thinking: "" | "on" | "off";
+  effort: string;
+}
+
+let shared = loadSharedLocal();
+
+function loadSharedLocal(): SharedModelSettings {
+  try {
+    const raw = localStorage.getItem(CONTEXT_SIZE_KEY);
+    const cap = Number(raw);
+    const thinkingRaw = localStorage.getItem(THINKING_KEY);
+    const thinking = thinkingRaw
+      ? (JSON.parse(thinkingRaw) as Partial<ThinkingSetting>)
+      : null;
+    return {
+      context_cap:
+        Number.isFinite(cap) && cap >= 0 && cap <= 262144
+          ? Math.round(cap)
+          : 0,
+      thinking: thinking && ["", "on", "off"].includes(String(thinking.mode))
+        ? (thinking.mode as SharedModelSettings["thinking"])
+        : "",
+      effort: thinking?.effort ?? "",
+    };
+  } catch {
+    return { context_cap: 0, thinking: "", effort: "" };
+  }
+}
+
+function cacheShared(next: SharedModelSettings) {
+  shared = next;
+  localStorage.setItem(CONTEXT_SIZE_KEY, String(next.context_cap));
+}
+
+/** Pulls the shared settings from the gateway and repaints both controls. */
+async function refreshSharedSettings() {
+  try {
+    const remote = (await invoke("settings_get", {
+      conn,
+    })) as Partial<SharedModelSettings>;
+    cacheShared({
+      context_cap:
+        Number.isFinite(remote.context_cap ?? NaN) &&
+        (remote.context_cap ?? 0) >= 0 &&
+        (remote.context_cap ?? 0) <= 262144
+          ? Math.round(remote.context_cap ?? 0)
+          : 0,
+      thinking: ["", "on", "off"].includes(String(remote.thinking))
+        ? (remote.thinking as SharedModelSettings["thinking"])
+        : "",
+      effort: String(remote.effort ?? ""),
+    });
+    applySharedToUi();
+  } catch {
+    // The gateway is not reachable; the cached copy stays in effect and the
+    // next save retries the push.
+  }
+}
+
+/** Best-effort push of the current shared copy; failures are silent. */
+async function pushSharedSettings() {
+  try {
+    await invoke("settings_set", {
+      conn,
+      contextCap: shared.context_cap,
+      thinking: shared.thinking,
+      effort: shared.effort,
+    });
+  } catch {
+    // Offline: the local mirror already holds the change and the next
+    // successful refresh after the gateway returns will confirm it.
+  }
+}
+
 function storedContextSize(): number {
-  const raw = Number(localStorage.getItem(CONTEXT_SIZE_KEY));
-  return Number.isFinite(raw) && raw >= 8192 && raw <= 262144 ? raw : 0;
+  return shared.context_cap;
 }
 
 /**
@@ -1114,17 +1230,39 @@ function trimHistoryToTokens(
   return [...messages];
 }
 
-setContextSize.value = String(storedContextSize() || 262144);
+function applySharedToUi() {
+  setContextSize.value = String(shared.context_cap || 262144);
+  setContextSizeLabel.textContent = contextLabel(Number(setContextSize.value));
+  if (setThinking && setThinkingEffort) {
+    // The send path reads the global `thinking`, so the shared copy has to
+    // flow into it as well, not just the controls.
+    thinking = {
+      mode: shared.thinking,
+      effort: shared.effort as ThinkingSetting["effort"],
+    };
+    saveThinking();
+    setThinking.value = thinking.mode;
+    setThinkingEffort.value = thinking.effort;
+    setThinkingEffort.disabled = thinking.mode === "off";
+  }
+}
+
+setContextSize.value = String(shared.context_cap || 262144);
 setContextSizeLabel.textContent = contextLabel(Number(setContextSize.value));
 setContextSize.addEventListener("input", () => {
   setContextSizeLabel.textContent = contextLabel(Number(setContextSize.value));
 });
 
 document.getElementById("set-context-size-save")!.addEventListener("click", () => {
-  const tokens = Number(setContextSize.value);
-  localStorage.setItem(CONTEXT_SIZE_KEY, String(tokens));
+  cacheShared({
+    ...shared,
+    context_cap: Number(setContextSize.value),
+  });
+  // The local mirror is the source for sends even offline; the gateway copy
+  // catches up here, or on the next refresh once it is reachable.
+  void pushSharedSettings();
   setContextSizeStatus.className = "status ok";
-  setContextSizeStatus.textContent = `Context capped at ${contextLabel(tokens)} for new prompts.`;
+  setContextSizeStatus.textContent = `Context capped at ${contextLabel(Number(setContextSize.value))} for new prompts.`;
 });
 
 const setThinking = document.getElementById("set-thinking") as HTMLSelectElement | null;
@@ -1141,12 +1279,17 @@ if (setThinking && setThinkingEffort) {
   setThinking.addEventListener("change", () => {
     thinking = { ...thinking, mode: setThinking.value as ThinkingSetting["mode"] };
     saveThinking();
+    shared = { ...shared, thinking: thinking.mode };
+    void pushSharedSettings();
     effortEnabled();
   });
   setThinkingEffort.addEventListener("change", () => {
     thinking = { ...thinking, effort: setThinkingEffort.value as ThinkingSetting["effort"] };
     saveThinking();
+    shared = { ...shared, effort: thinking.effort };
+    void pushSharedSettings();
   });
+  void refreshSharedSettings();
 }
 
 // -- embedded host status ----------------------------------------------------
