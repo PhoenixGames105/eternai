@@ -94,6 +94,19 @@ impl Engine {
         })
     }
 
+    /// Live prompt-token count of the request that last used a slot, or
+    /// `None` when the engine cannot answer or no request has been served yet.
+    /// Unlike the cached `/health` figure this is read at request time, so a
+    /// measurement taken right after a turn pairs with that turn's prompt.
+    pub async fn last_prompt_tokens(&self) -> Option<u64> {
+        let slots = self.get_json("/slots").await?;
+        slots.as_array().and_then(|a| {
+            a.iter()
+                .filter_map(|s| s.get("n_prompt_tokens").and_then(Value::as_u64))
+                .max()
+        })
+    }
+
     /// llama.cpp returns 404 (or 400) on builds without `/tokenize`, so any
     /// success-shaped answer means the route exists. The live Strata build 404s,
     /// which downgrades the gateway to estimated token counts.

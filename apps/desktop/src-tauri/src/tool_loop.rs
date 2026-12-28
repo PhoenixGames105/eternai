@@ -152,6 +152,10 @@ pub struct Outcome {
     pub aborted: bool,
     /// True when the user stopped the turn; `reply` is whatever streamed first.
     pub cancelled: bool,
+    /// JSON size in characters of the request body the final generation sent.
+    /// Paired with the engine's own `n_prompt_tokens` after the turn, this is
+    /// the sample the frontend uses to calibrate its chars-per-token estimate.
+    pub prompt_chars: u64,
 }
 
 // -- SSE reassembly ---------------------------------------------------------
@@ -394,17 +398,20 @@ pub async fn run<S: Sink + ?Sized>(
 
     let mut steps: Vec<Step> = Vec::new();
     let mut image_cache: ImageCache = ImageCache::new();
+    // Body size of the most recent generation, for calibration pairing.
+    let mut prompt_chars: u64 = 0;
 
     for _round in 1..=MAX_ROUNDS {
         // A stop pressed while the previous round's tools ran ends the turn
         // here rather than buying one more generation.
         if cancel.cancelled() {
-            return Ok(stopped(prompt, messages, prompt_len, String::new()));
+            return Ok(stopped(prompt, messages, prompt_len, String::new(), 0));
         }
 
         let wire = wire_messages(conn, &messages, vision, &mut image_cache).await;
-        let (text, native_calls, halted) =
+        let (text, native_calls, halted, chars) =
             generate(sink, conn, &wire, options, id, mode, &specs, cancel).await?;
+        prompt_chars = chars;
 
         let calls: Vec<ToolCall> = match mode {
             ToolMode::Native => native_calls,
@@ -436,7 +443,7 @@ pub async fn run<S: Sink + ?Sized>(
             if !reply.trim().is_empty() {
                 messages.push(ChatMessage::text("assistant", &reply));
             }
-            return Ok(stopped(prompt, messages, prompt_len, reply));
+            return Ok(stopped(prompt, messages, prompt_len, reply, prompt_chars));
         }
 
         if calls.is_empty() {
@@ -452,6 +459,7 @@ pub async fn run<S: Sink + ?Sized>(
                 exchange,
                 aborted: false,
                 cancelled: false,
+                prompt_chars,
             });
         }
 
@@ -529,6 +537,7 @@ pub async fn run<S: Sink + ?Sized>(
         exchange,
         aborted: true,
         cancelled: false,
+        prompt_chars,
     })
 }
 
@@ -541,6 +550,7 @@ fn stopped(
     mut messages: Vec<ChatMessage>,
     prompt_len: usize,
     reply: String,
+    prompt_chars: u64,
 ) -> Outcome {
     let mut exchange = prompt;
     exchange.extend(messages.split_off(prompt_len));
@@ -549,6 +559,7 @@ fn stopped(
         exchange,
         aborted: false,
         cancelled: true,
+        prompt_chars,
     }
 }
 
@@ -557,9 +568,10 @@ fn stopped(
 /// Streams one generation, forwarding text as it arrives and collecting any
 /// tool calls the engine streams alongside it.
 ///
-/// Returns the raw text, the tool calls, and whether the stream was cut short
-/// by a stop — in which case the caller must not treat the text as a finished
-/// reply.
+/// Returns the raw text, the tool calls, whether the stream was cut short — in
+/// which case the caller must not treat the text as a finished reply — and the
+/// character size of the body sent, for calibration against the engine's own
+/// token count.
 async fn generate<S: Sink + ?Sized>(
     sink: &S,
     conn: &Conn,
@@ -569,7 +581,7 @@ async fn generate<S: Sink + ?Sized>(
     mode: ToolMode,
     specs: &Value,
     cancel: &CancelFlag,
-) -> Result<(String, Vec<ToolCall>, bool), String> {
+) -> Result<(String, Vec<ToolCall>, bool, u64), String> {
     let mut body = json!({ "messages": messages, "stream": true });
     if let (Some(map), Some(opts)) = (body.as_object_mut(), options.as_object()) {
         for (key, value) in opts {
@@ -579,6 +591,11 @@ async fn generate<S: Sink + ?Sized>(
     if mode == ToolMode::Native {
         body["tools"] = specs.clone();
     }
+
+    // The engine tokenizes the rendered template, not this JSON, but the
+    // serialization is a consistent proxy: the frontend folds the residual
+    // template framing into its calibrated chars-per-token ratio.
+    let prompt_chars = body.to_string().chars().count() as u64;
 
     let resp = conn
         .request(reqwest::Method::POST, "/v1/chat/completions")
@@ -665,7 +682,7 @@ async fn generate<S: Sink + ?Sized>(
             sink.emit("chat://delta", json!({ "id": id, "delta": rest }));
         }
     }
-    Ok((raw, acc.calls(), halted))
+    Ok((raw, acc.calls(), halted, prompt_chars))
 }
 
 // -- gateway plumbing -------------------------------------------------------

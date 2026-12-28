@@ -575,6 +575,13 @@ interface ErrorEvent {
   id: string;
   message: string;
 }
+interface UsageEvent {
+  id: string;
+  /** JSON size in characters of the request body sent for this turn. */
+  chars: number;
+  /** The engine's real prompt-token count for that request. */
+  tokens: number;
+}
 interface ToolEvent {
   id: string;
   tool: string;
@@ -861,6 +868,13 @@ setInterval(refreshChatHistory, 3000);
 // stream's listeners, because the shell emits these after `chat://done`.
 void listen<{ id: string; message: string }>("chat://notice", (e) => {
   addBubble("msg-notice", e.payload.message);
+});
+
+// Token-calibration samples from the shell (request body size vs the engine's
+// real prompt-token count). Drives the chars-per-token used when trimming the
+// sent window; silent when the engine cannot report a count.
+void listen<UsageEvent>("chat://usage", (e) => {
+  recordTokenSample(e.payload.chars, e.payload.tokens);
 });
 
 chatInput.addEventListener("keydown", (e) => {
@@ -1206,10 +1220,13 @@ function storedContextSize(): number {
  * with 20% of the cap held back as headroom (`TRIM_HEADROOM`) for the
  * injected system, personality, and tool blocks and the next exchange.
  *
- * Token counts are estimated at `CHARS_PER_TOKEN` chars per token, a value
- * deliberately below the common ~4: measured against this model's real
- * tokenizer, English text runs closer to ~3.1 chars/token, so a /4 estimate
- * silently sends 30% more tokens than it thinks. The visible transcript
+ * Token counts are estimated at `charsPerToken()` chars per token. The ratio
+ * starts at `DEFAULT_CHARS_PER_TOKEN` — deliberately below the common ~4
+ * (this model's tokenizer runs closer to ~3.1 for English) — and is then
+ * auto-calibrated: after every turn the shell pairs the request body's
+ * character count with the engine's own prompt-token count and nudges the
+ * ratio toward the observed value (`recordTokenSample`), clamped to a sane
+ * range so one odd request cannot wreck the estimate. The visible transcript
  * keeps everything; only the sent window is trimmed. Always keeps the
  * newest user message.
  *
@@ -1219,13 +1236,67 @@ function storedContextSize(): number {
  * headroom buys several messages between reloads.
  */
 const TRIM_HEADROOM = 0.2;
-const CHARS_PER_TOKEN = 3;
+const DEFAULT_CHARS_PER_TOKEN = 3;
+const MIN_CHARS_PER_TOKEN = 2;
+const MAX_CHARS_PER_TOKEN = 5;
+const CALIBRATION_ALPHA = 0.25;
+const CALIBRATION_STORAGE_KEY = "eternai.charsPerToken";
+
+/** Observed chars-per-token, folded in from calibration samples. Null = uncalibrated. */
+let calibratedCharsPerToken: number | null = null;
+
+/**
+ * Effective chars-per-token for the estimate. A calibrated ratio is trusted
+ * as-is — it is measured against the engine's real tokenizer — while the
+ * fallback stays deliberately pessimistic so an uncalibrated first turn still
+ * fits the cap.
+ */
+function charsPerToken(): number {
+  if (calibratedCharsPerToken !== null) return calibratedCharsPerToken;
+  return DEFAULT_CHARS_PER_TOKEN;
+}
+
+/** Restores a previously calibrated ratio from disk. */
+function loadCharsPerToken(): void {
+  try {
+    const raw = localStorage.getItem(CALIBRATION_STORAGE_KEY);
+    const value = raw ? Number(raw) : NaN;
+    if (Number.isFinite(value) && value >= MIN_CHARS_PER_TOKEN && value <= MAX_CHARS_PER_TOKEN) {
+      calibratedCharsPerToken = value;
+    }
+  } catch {
+    // Storage unavailable in some webviews; the default holds.
+  }
+}
+
+/**
+ * One calibration sample: `chars` is the JSON size of the request body the
+ * shell sent, `tokens` the engine's real prompt-token count for it. The
+ * observed ratio is folded into the running estimate with an EMA so no single
+ * request (a big JSON escaping turn, a template hiccup) swings the window.
+ */
+function recordTokenSample(chars: number, tokens: number): void {
+  if (!Number.isFinite(chars) || !Number.isFinite(tokens) || chars <= 0 || tokens <= 0) return;
+  const observed = Math.min(
+    MAX_CHARS_PER_TOKEN,
+    Math.max(MIN_CHARS_PER_TOKEN, chars / tokens),
+  );
+  const previous = calibratedCharsPerToken ?? DEFAULT_CHARS_PER_TOKEN;
+  calibratedCharsPerToken = previous * (1 - CALIBRATION_ALPHA) + observed * CALIBRATION_ALPHA;
+  try {
+    localStorage.setItem(CALIBRATION_STORAGE_KEY, String(calibratedCharsPerToken));
+  } catch {
+    // Persisted calibration is a nicety; the estimate already works.
+  }
+}
+
+loadCharsPerToken();
 
 function trimHistoryToTokens(
   messages: ChatMessage[],
   capTokens: number,
 ): ChatMessage[] {
-  const budget = capTokens * CHARS_PER_TOKEN * (1 - TRIM_HEADROOM);
+  const budget = capTokens * charsPerToken() * (1 - TRIM_HEADROOM);
   let chars = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
     chars += messages[i].content.length;

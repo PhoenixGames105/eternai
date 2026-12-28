@@ -320,6 +320,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/tokenize", post(handle_tokenize))
         .route("/etern/edge-window", post(handle_edge_window))
+        .route("/etern/engine-token-count", get(handle_engine_token_count))
         .route("/etern/search", get(handle_search))
         .route("/etern/tools", get(handle_tools))
         .route("/etern/tools/execute", post(handle_tools_execute))
@@ -502,6 +503,23 @@ async fn handle_edge_window(
         .unwrap_or(TokenSource::Estimated);
 
     window::handle(body, template_sha, token_source).await
+}
+
+/// Live engine token counter for calibration.
+///
+/// `/health` only carries the slot's prompt-token figure as of the last props
+/// refresh, which can be a whole request stale. A caller that just finished a
+/// turn needs the count of *that* request, so this reads `/slots` at request
+/// time instead. `prompt_tokens: null` when the engine is not serving or no
+/// request has used the slot yet.
+async fn handle_engine_token_count(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = auth::check_any(&state.cfg, &state.store, &headers) {
+        return err.into();
+    }
+    Json(json!({ "prompt_tokens": state.engine.last_prompt_tokens().await })).into_response()
 }
 
 /// llama.cpp exposes `/tokenize`; some builds (e.g. the Strata service) 404 it.

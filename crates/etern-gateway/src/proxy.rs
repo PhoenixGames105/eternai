@@ -204,6 +204,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_token_count_is_null_when_the_engine_cannot_answer() {
+        use axum::extract::State as AxumState;
+        let state = state_with(None, EngineState::Ready);
+        let resp = crate::handle_engine_token_count(AxumState(state.clone()), HeaderMap::new()).await;
+        // Port 1 never answers `/slots`, so the live figure stays null rather
+        // than inventing one.
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["prompt_tokens"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
     async fn in_flight_returns_when_a_request_ends() {
         let state = state_with(None, EngineState::Ready);
         assert_eq!(state.health.in_flight(), 0);
