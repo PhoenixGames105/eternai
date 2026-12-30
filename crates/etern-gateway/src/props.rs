@@ -158,6 +158,10 @@ impl EngineFingerprint {
             template_sha: Self::template_sha(template),
             n_ctx,
             token_source: if has_tokenize { TokenSource::Engine } else { TokenSource::Estimated },
+            // An OpenAI-only engine cannot report a server-side chat template,
+            // so `chat_template_caps` is absent there and the flags below are
+            // already `false`: a router that 404s `/props` does not serve a
+            // template the tool protocol could rely on.
             supports_tools: flag("chat_template_caps", "supports_tools"),
             supports_vision: flag("modalities", "vision"),
         }
@@ -444,6 +448,42 @@ mod tests {
         assert!(!status.loaded);
         assert_eq!(status.slots, None);
         assert_eq!(status.last_prompt_tokens, None);
+    }
+
+    #[test]
+    fn the_synthetic_openai_path_degrades_cleanly() {
+        // `Engine::openai_snapshot` synthesises a props body for engines with
+        // no llama.cpp routes. Without capability data both flags stay off,
+        // and the sentinel template must not collide with a real empty one.
+        let bare = json!({
+            "etern_openai_only": true,
+            "chat_template": "<openai-only: no server template>",
+        });
+        let fp = EngineFingerprint::from_props(&bare, None, false);
+        assert!(!fp.supports_tools, "nothing advertised means no tools");
+        assert!(!fp.supports_vision, "nor vision");
+        assert_eq!(
+            fp.template_sha,
+            EngineFingerprint::template_sha("<openai-only: no server template>"),
+            "the sentinel is a stable, non-empty identity"
+        );
+
+        // When the engine publishes capabilities via `/v1/models`, the
+        // synthetic body carries them and the fingerprint reports truth.
+        let advertised = json!({
+            "etern_openai_only": true,
+            "model_alias": "qwen4-35b-a3b",
+            "chat_template": "<openai-only: no server template>",
+            "total_n_ctx": 300_000,
+            "chat_template_caps": { "supports_tools": true },
+            "modalities": { "vision": false },
+        });
+        let fp = EngineFingerprint::from_props(&advertised, Some(&json!({})), false);
+        assert!(fp.supports_tools, "a real tool-capable engine must stay usable");
+        assert!(!fp.supports_vision);
+        assert_eq!(fp.n_ctx, Some(300_000));
+        assert_eq!(fp.model, "qwen4-35b-a3b");
+        assert_eq!(fp.token_source, TokenSource::Estimated);
     }
 
     #[test]

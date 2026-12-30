@@ -12,6 +12,8 @@
 //!   GET  /v1/models              proxied
 //!   POST /v1/chat/completions    proxied, streaming passed through
 //!   POST /tokenize               proxied when the engine has it, else 501
+//!   GET  /etern/engine-token-count  live prompt-token count of the last
+//!                                   generation, for calibration
 //!   POST /etern/edge-window      proposes the 8k window for the edge model
 //!   POST /etern/sync/push        edge device replays its offline outbox
 //!   GET  /etern/sync/window      proposes the edge window from desktop state
@@ -197,11 +199,22 @@ pub async fn run(
     });
 
     // Discover the engine before binding, so the first client never reads an
-    // empty fingerprint and concludes the desktop is offline.
-    if let Some(snap) = state.engine.snapshot().await {
+    // empty fingerprint and concludes the desktop is offline. An OpenAI-only
+    // engine gets the synthetic path instead of a 404-spammed native one.
+    if state.engine.native_discovery().await {
+        if let Some(snap) = state.engine.snapshot().await {
+            apply_snapshot(&state, snap);
+        }
+    } else if let Some(snap) = state.engine.openai_snapshot().await {
         apply_snapshot(&state, snap);
     }
-    state.health.record(state.engine.probe_health().await);
+    let mut probe = state.engine.probe_health().await;
+    // Same mapping as the prober: an OpenAI-only engine 404s `/health` but
+    // serves inference, and any HTTP answer proves a listener is up.
+    if probe == health::Probe::Unexpected && state.engine.alive_recently() {
+        probe = health::Probe::Healthy;
+    }
+    state.health.record(probe);
 
     tokio::spawn(prober(state.clone()));
 
@@ -372,7 +385,15 @@ async fn prober(state: Arc<AppState>) {
     loop {
         ticker.tick().await;
 
-        let probe = state.engine.probe_health().await;
+        let mut probe = state.engine.probe_health().await;
+        // An OpenAI-only engine serves inference but answers nothing
+        // llama.cpp-shaped: its `/health` 404 classifies as `Unexpected`,
+        // which would park the state machine on `Loading` forever even while
+        // the port plainly serves. If the engine answered HTTP at all this
+        // tick, that is the health signal that matters.
+        if probe == health::Probe::Unexpected && state.engine.alive_recently() {
+            probe = health::Probe::Healthy;
+        }
         let was = state.health.state();
         let now = state.health.record(probe);
         if was != now {
@@ -393,14 +414,22 @@ async fn prober(state: Arc<AppState>) {
 
         // Props are only worth fetching once there is a model behind the port.
         if now.is_serving() && !state.props.is_fresh(std::time::Instant::now()) {
-            match state.engine.snapshot().await {
-                Some(snap) => apply_snapshot(&state, snap),
-                None => {
-                    // The engine answered the health probe but not `/props`:
-                    // it is mid-swap. Keep the old fingerprint rather than
-                    // publishing a hole.
-                    tracing::debug!("props unavailable while engine is serving");
+            // OpenAI-only engines 404 `/props`, `/slots`, `/tokenize`; skip the
+            // native discovery pass entirely (the capability cache in `Engine`
+            // keeps that to one probe per cooldown window) and synthesise what
+            // clients need from `/v1/models`.
+            if state.engine.native_discovery().await {
+                match state.engine.snapshot().await {
+                    Some(snap) => apply_snapshot(&state, snap),
+                    None => {
+                        // The engine answered the health probe but not `/props`:
+                        // it is mid-swap. Keep the old fingerprint rather than
+                        // publishing a hole.
+                        tracing::debug!("props unavailable while engine is serving");
+                    }
                 }
+            } else if let Some(snap) = state.engine.openai_snapshot().await {
+                apply_snapshot(&state, snap);
             }
         }
     }
@@ -519,7 +548,14 @@ async fn handle_engine_token_count(
     if let Err(err) = auth::check_any(&state.cfg, &state.store, &headers) {
         return err.into();
     }
-    Json(json!({ "prompt_tokens": state.engine.last_prompt_tokens().await })).into_response()
+    // An OpenAI-only engine has no `/slots`; asking anyway would 404 in its
+    // log once per turn. The capability cache answers this for free.
+    let tokens = if state.engine.native_discovery().await {
+        state.engine.last_prompt_tokens().await
+    } else {
+        None
+    };
+    Json(json!({ "prompt_tokens": tokens })).into_response()
 }
 
 /// llama.cpp exposes `/tokenize`; some builds (e.g. the Strata service) 404 it.
