@@ -329,6 +329,70 @@ pollStatus();
 setInterval(pollStatus, 5000);
 
 // ---------------------------------------------------------------------------
+// Token speed chip
+// ---------------------------------------------------------------------------
+
+const speedChip = document.getElementById("speed-chip")!;
+
+interface SpeedWatch {
+  id: string;
+  startedAt: number;
+  /** Characters of assistant prose streamed so far this turn. */
+  chars: number;
+  timer: number;
+  /** True once the engine's exact measurement replaced the estimate. */
+  measured: boolean;
+}
+let speedWatch: SpeedWatch | null = null;
+
+/**
+ * Time excluded from the decode estimate: template rendering and prompt
+ * evaluation happen before the first token, and counting them would report
+ * the prompt-read latency as if it were generation speed.
+ */
+const SPEED_STARTUP_GRACE_MS = 400;
+
+function speedLabel(tokens: number, seconds: number): string {
+  const rate = tokens / seconds;
+  if (!Number.isFinite(rate) || rate <= 0) return "— tok/s";
+  return `${rate >= 100 ? rate.toFixed(0) : rate.toFixed(1)} tok/s`;
+}
+
+/** Starts the live estimate for a turn; the exact value arrives via `chat://speed`. */
+function startSpeedWatch(id: string) {
+  stopSpeedWatchTimer();
+  speedWatch = { id, startedAt: performance.now(), chars: 0, timer: 0, measured: false };
+  speedChip.hidden = false;
+  speedChip.textContent = "… tok/s";
+  speedChip.title = "Estimating generation speed";
+  speedWatch.timer = window.setInterval(() => {
+    const w = speedWatch;
+    if (!w || w.measured || w.id !== id) return;
+    const elapsed = performance.now() - w.startedAt - SPEED_STARTUP_GRACE_MS;
+    if (elapsed < 250) return;
+    // The estimate rides the same chars-per-token calibration the trim
+    // window uses, so it improves as calibration samples land.
+    speedChip.textContent = speedLabel(w.chars / charsPerToken(), elapsed / 1000);
+  }, 500);
+}
+
+function stopSpeedWatchTimer() {
+  if (speedWatch) window.clearInterval(speedWatch.timer);
+}
+
+// The shell reports the engine's own token count and decode time right
+// before `chat://done`; that replaces the estimate for good.
+void listen<SpeedEvent>("chat://speed", (e) => {
+  const w = speedWatch;
+  if (!w || e.payload.id !== w.id) return;
+  w.measured = true;
+  stopSpeedWatchTimer();
+  const seconds = e.payload.ms / 1000;
+  speedChip.textContent = speedLabel(e.payload.tokens, seconds);
+  speedChip.title = `${e.payload.tokens} tokens in ${seconds.toFixed(1)}s (engine-measured)`;
+});
+
+// ---------------------------------------------------------------------------
 // Chat
 // ---------------------------------------------------------------------------
 
@@ -582,6 +646,13 @@ interface UsageEvent {
   /** The engine's real prompt-token count for that request. */
   tokens: number;
 }
+interface SpeedEvent {
+  id: string;
+  /** Completion tokens the engine generated for the turn. */
+  tokens: number;
+  /** Decode time in milliseconds (first token to stream end). */
+  ms: number;
+}
 interface ToolEvent {
   id: string;
   tool: string;
@@ -665,12 +736,14 @@ async function sendChat(text: string) {
   const bubble = addBubble("msg-assistant", "");
   let assistantText = "";
   let finished = false;
+  startSpeedWatch(id);
 
   // One-shot listeners for this stream's correlation id.
   const offs = await Promise.all([
     listen<DeltaEvent>("chat://delta", (e) => {
       if (e.payload.id !== id) return;
       assistantText += e.payload.delta;
+      if (speedWatch && speedWatch.id === id) speedWatch.chars += e.payload.delta.length;
       // Live prose normally has no references; only pay for the structured
       // render once one appears, so token-by-token updates stay cheap.
       if (assistantText.includes("[[images/")) {
@@ -749,6 +822,9 @@ async function sendChat(text: string) {
     renderSendButton();
     chatInput.focus();
     await refreshChatHistory();
+    // The engine's exact figure (if it arrived) is already on the chip; the
+    // timer stops here either way.
+    stopSpeedWatchTimer();
   } catch (err) {
     addBubble("msg-error", String(err));
     done();
@@ -758,6 +834,7 @@ async function sendChat(text: string) {
     renderSendButton();
     chatInput.focus();
     await refreshChatHistory();
+    stopSpeedWatchTimer();
   }
 }
 

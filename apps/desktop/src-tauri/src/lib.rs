@@ -859,6 +859,8 @@ impl Turns {
 /// Runs one chat turn to completion, relaying progress to the frontend:
 ///   `chat://delta` `{ id, delta }`          assistant text
 ///   `chat://tool`  `{ id, tool, ok, error }` one executed tool step
+///   `chat://speed` `{ id, tokens, ms }`     decode measurement for the turn
+///   `chat://usage` `{ id, chars, tokens }`  calibration sample for the prompt
 ///   `chat://done`  `{ id }`
 ///   `chat://error` `{ id, message }`
 ///
@@ -922,6 +924,38 @@ async fn chat_send(
             "chat://notice",
             json!({ "id": id, "message": "stopped by you" }),
         );
+    }
+    // The engine's own decode measurement: completion tokens over the time
+    // the stream spent generating (prompt evaluation excluded). Shown on the
+    // speed chip; absent when the engine did not stream usage.
+    if let Some(tokens) = outcome.completion_tokens {
+        if outcome.decode_ms > 0 {
+            let _ = app.emit(
+                "chat://speed",
+                json!({ "id": id, "tokens": tokens, "ms": outcome.decode_ms }),
+            );
+        }
+    }
+    // Calibration sample: the request's own body size paired with the token
+    // count the engine reports for the request that just used its slot. A
+    // miss here is silent — the estimate simply stays at its current value.
+    if outcome.prompt_chars > 0 {
+        if let Ok(resp) = conn
+            .request(reqwest::Method::GET, "/etern/engine-token-count")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.json::<Value>().await {
+                    if let Some(tokens) = body.get("prompt_tokens").and_then(Value::as_u64) {
+                        let _ = app.emit(
+                            "chat://usage",
+                            json!({ "id": id, "chars": outcome.prompt_chars, "tokens": tokens }),
+                        );
+                    }
+                }
+            }
+        }
     }
     let _ = app.emit("chat://done", json!({ "id": id }));
 

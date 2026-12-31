@@ -156,6 +156,13 @@ pub struct Outcome {
     /// Paired with the engine's own `n_prompt_tokens` after the turn, this is
     /// the sample the frontend uses to calibrate its chars-per-token estimate.
     pub prompt_chars: u64,
+    /// Completion tokens the engine reported for the whole turn (all rounds),
+    /// when it streams usage. `None` when the engine did not report.
+    pub completion_tokens: Option<u64>,
+    /// Decode time in milliseconds: first content token to stream end, summed
+    /// across the turn's rounds. Prompt evaluation is not included — this is
+    /// the generation speed the chip shows.
+    pub decode_ms: u64,
 }
 
 // -- SSE reassembly ---------------------------------------------------------
@@ -245,6 +252,9 @@ impl ToolCallAccumulator {
 struct Piece {
     delta: Value,
     content: Option<String>,
+    /// `usage.completion_tokens` from the final chunk, when the engine was
+    /// asked for it (`stream_options.include_usage`).
+    usage: Option<u64>,
 }
 
 fn parse_sse_line(line: &str) -> Option<Piece> {
@@ -253,7 +263,18 @@ fn parse_sse_line(line: &str) -> Option<Piece> {
         return None;
     }
     let value: Value = serde_json::from_str(data).ok()?;
-    let delta = value.get("choices")?.get(0)?.get("delta")?.clone();
+    // The usage chunk carries an empty `choices`, so it is read before the
+    // delta lookup below, which would drop it.
+    let usage = value
+        .get("usage")
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(Value::as_u64);
+    let delta = value
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("delta"))
+        .cloned()
+        .unwrap_or_default();
     let content = delta
         .get("content")
         .and_then(Value::as_str)
@@ -263,10 +284,10 @@ fn parse_sse_line(line: &str) -> Option<Piece> {
         .get("tool_calls")
         .and_then(Value::as_array)
         .is_some_and(|a| !a.is_empty());
-    if content.is_none() && !has_calls {
+    if content.is_none() && !has_calls && usage.is_none() {
         return None;
     }
-    Some(Piece { delta, content })
+    Some(Piece { delta, content, usage })
 }
 
 // -- text-protocol gate -----------------------------------------------------
@@ -400,18 +421,33 @@ pub async fn run<S: Sink + ?Sized>(
     let mut image_cache: ImageCache = ImageCache::new();
     // Body size of the most recent generation, for calibration pairing.
     let mut prompt_chars: u64 = 0;
+    // Decode measurements across all rounds, for the tokens/sec chip.
+    let mut total_tokens: Option<u64> = None;
+    let mut total_decode_ms: u64 = 0;
 
     for _round in 1..=MAX_ROUNDS {
         // A stop pressed while the previous round's tools ran ends the turn
         // here rather than buying one more generation.
         if cancel.cancelled() {
-            return Ok(stopped(prompt, messages, prompt_len, String::new(), 0));
+            return Ok(stopped(
+                prompt,
+                messages,
+                prompt_len,
+                String::new(),
+                0,
+                total_tokens,
+                total_decode_ms,
+            ));
         }
 
         let wire = wire_messages(conn, &messages, vision, &mut image_cache).await;
-        let (text, native_calls, halted, chars) =
-            generate(sink, conn, &wire, options, id, mode, &specs, cancel).await?;
-        prompt_chars = chars;
+        let gen = generate(sink, conn, &wire, options, id, mode, &specs, cancel).await?;
+        let (text, native_calls, halted) = (gen.text, gen.calls, gen.halted);
+        prompt_chars = gen.prompt_chars;
+        if let Some(t) = gen.tokens {
+            total_tokens = Some(total_tokens.unwrap_or(0) + t);
+        }
+        total_decode_ms += gen.decode_ms;
 
         let calls: Vec<ToolCall> = match mode {
             ToolMode::Native => native_calls,
@@ -443,7 +479,15 @@ pub async fn run<S: Sink + ?Sized>(
             if !reply.trim().is_empty() {
                 messages.push(ChatMessage::text("assistant", &reply));
             }
-            return Ok(stopped(prompt, messages, prompt_len, reply, prompt_chars));
+            return Ok(stopped(
+                prompt,
+                messages,
+                prompt_len,
+                reply,
+                prompt_chars,
+                total_tokens,
+                total_decode_ms,
+            ));
         }
 
         if calls.is_empty() {
@@ -460,6 +504,8 @@ pub async fn run<S: Sink + ?Sized>(
                 aborted: false,
                 cancelled: false,
                 prompt_chars,
+                completion_tokens: total_tokens,
+                decode_ms: total_decode_ms,
             });
         }
 
@@ -538,6 +584,8 @@ pub async fn run<S: Sink + ?Sized>(
         aborted: true,
         cancelled: false,
         prompt_chars,
+        completion_tokens: total_tokens,
+        decode_ms: total_decode_ms,
     })
 }
 
@@ -551,6 +599,8 @@ fn stopped(
     prompt_len: usize,
     reply: String,
     prompt_chars: u64,
+    total_tokens: Option<u64>,
+    total_decode_ms: u64,
 ) -> Outcome {
     let mut exchange = prompt;
     exchange.extend(messages.split_off(prompt_len));
@@ -560,18 +610,31 @@ fn stopped(
         aborted: false,
         cancelled: true,
         prompt_chars,
+        completion_tokens: total_tokens,
+        decode_ms: total_decode_ms,
     }
 }
 
 // -- generation -------------------------------------------------------------
 
+/// One generation round's result: the raw text, the tool calls, whether the
+/// stream was cut short, the request body size, and the decode measurement.
+struct Generation {
+    text: String,
+    calls: Vec<ToolCall>,
+    /// The stream was stopped mid-token; the text is not a finished reply.
+    halted: bool,
+    /// JSON size in characters of the body sent, for calibration.
+    prompt_chars: u64,
+    /// Completion tokens the engine reported for this round, if it streams
+    /// usage.
+    tokens: Option<u64>,
+    /// Decode time in milliseconds: first content token to stream end.
+    decode_ms: u64,
+}
+
 /// Streams one generation, forwarding text as it arrives and collecting any
 /// tool calls the engine streams alongside it.
-///
-/// Returns the raw text, the tool calls, whether the stream was cut short — in
-/// which case the caller must not treat the text as a finished reply — and the
-/// character size of the body sent, for calibration against the engine's own
-/// token count.
 async fn generate<S: Sink + ?Sized>(
     sink: &S,
     conn: &Conn,
@@ -581,8 +644,14 @@ async fn generate<S: Sink + ?Sized>(
     mode: ToolMode,
     specs: &Value,
     cancel: &CancelFlag,
-) -> Result<(String, Vec<ToolCall>, bool, u64), String> {
-    let mut body = json!({ "messages": messages, "stream": true });
+) -> Result<Generation, String> {
+    let mut body = json!({
+        "messages": messages,
+        "stream": true,
+        // Ask for the token counter in the final chunk so the shell can show
+        // real tokens/sec. Engines that ignore the flag simply omit it.
+        "stream_options": { "include_usage": true },
+    });
     if let (Some(map), Some(opts)) = (body.as_object_mut(), options.as_object()) {
         for (key, value) in opts {
             map.insert(key.clone(), value.clone());
@@ -621,6 +690,10 @@ async fn generate<S: Sink + ?Sized>(
     let mut buf = String::new();
     let mut stream = Box::pin(resp.bytes_stream());
     let mut halted = false;
+    // Decode timing starts at the first *content* token, not the first chunk:
+    // prompt evaluation and tool-call fragments are not generation speed.
+    let mut first_token: Option<std::time::Instant> = None;
+    let mut tokens: Option<u64> = None;
     loop {
         // Poll on a timer as well as on data: a long prompt evaluation streams
         // nothing at all, and a stop pressed during it would otherwise wait for
@@ -659,8 +732,12 @@ async fn generate<S: Sink + ?Sized>(
             let Some(piece) = parse_sse_line(&line) else {
                 continue;
             };
+            if piece.usage.is_some() {
+                tokens = piece.usage;
+            }
             acc.absorb(&piece.delta);
             let Some(text) = piece.content else { continue };
+            first_token.get_or_insert_with(std::time::Instant::now);
             if mode == ToolMode::Text {
                 if let Some(safe) = gate.push(&text) {
                     sink.emit("chat://delta", json!({ "id": id, "delta": safe }));
@@ -682,7 +759,17 @@ async fn generate<S: Sink + ?Sized>(
             sink.emit("chat://delta", json!({ "id": id, "delta": rest }));
         }
     }
-    Ok((raw, acc.calls(), halted, prompt_chars))
+    let decode_ms = first_token
+        .map(|t| std::time::Instant::now().duration_since(t).as_millis() as u64)
+        .unwrap_or(0);
+    Ok(Generation {
+        text: raw,
+        calls: acc.calls(),
+        halted,
+        prompt_chars,
+        tokens,
+        decode_ms,
+    })
 }
 
 // -- gateway plumbing -------------------------------------------------------
@@ -1154,6 +1241,23 @@ mod tests {
         assert!(parse_sse_line("data: [DONE]").is_none());
         assert!(parse_sse_line("event: message").is_none());
         assert!(parse_sse_line(r#"data: {"choices":[{"delta":{}}]}"#).is_none());
+    }
+
+    #[test]
+    fn sse_line_reads_the_usage_chunk() {
+        // The final usage chunk carries an empty `choices`; the counter must
+        // still be read or the speed chip has nothing to show.
+        let piece = parse_sse_line(
+            r#"data: {"choices":[],"usage":{"completion_tokens":42,"prompt_tokens":7}}"#,
+        )
+        .unwrap();
+        assert_eq!(piece.usage, Some(42));
+        assert!(piece.content.is_none());
+
+        // Regular content chunks carry no usage.
+        let piece =
+            parse_sse_line(r#"data: {"choices":[{"delta":{"content":"hi"}}]}"#).unwrap();
+        assert_eq!(piece.usage, None);
     }
 
     #[test]

@@ -90,6 +90,11 @@ body {
   background: var(--err);
 }
 
+.chip-speed {
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
 .tabs {
   display: flex;
   gap: 4px;
