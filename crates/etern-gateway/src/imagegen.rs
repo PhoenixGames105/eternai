@@ -91,6 +91,15 @@ impl ImageGenerator for SdImageGenerator {
         };
 
         if !status.is_success() {
+            // A1111/Forge mount the whole `/sdapi` tree only under `--api`;
+            // a bare 404 with no JSON body is that flag missing, not a bad
+            // prompt — say so instead of passing the raw status through.
+            if status.as_u16() == 404 && body.trim().is_empty() {
+                return ImageGenOutcome::Unavailable(format!(
+                    "image server at {} has no API — relaunch it with --api in webui-user.bat",
+                    self.base
+                ));
+            }
             return ImageGenOutcome::Unavailable(server_reason(status, &body));
         }
 
