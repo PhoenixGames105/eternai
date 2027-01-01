@@ -55,6 +55,30 @@ async fn proxy(
         return err.into();
     }
 
+    // Diagnostics: when ETERNAI_WIRE_DUMP names a directory, every proxied
+    // inference body lands there, so what a phone or the desktop actually sent
+    // can be inspected without a packet capture.
+    if let Some(dir) = std::env::var_os("ETERNAI_WIRE_DUMP") {
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or_default();
+        let tag = headers
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect::<String>())
+            .unwrap_or_default();
+        let _ = std::fs::write(
+            dir.join(format!(
+                "gw_{stamp}_{tag}_{}.json",
+                path.replace('/', "_")
+            )),
+            &body,
+        );
+    }
+
     // A request that arrives while the engine is down would otherwise sit in a
     // connection-retry loop on the phone and look like a slow network.
     if !state.health.state().is_serving() {
