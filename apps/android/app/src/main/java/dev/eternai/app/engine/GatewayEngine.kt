@@ -40,8 +40,11 @@ class GatewayEngine(private val app: EternApplication) : Engine {
             .put("stream", true)
             .put("messages", toWire(messages))
         tools?.let { body.put("tools", it) }
-        thinkingKwargs(app.prefs.remoteThinking, app.prefs.remoteReasoningEffort)
-            ?.let { body.put("chat_template_kwargs", it) }
+        val kwargs = thinkingKwargs(app.prefs.remoteThinking, app.prefs.remoteReasoningEffort)
+        kwargs?.let { body.put("chat_template_kwargs", it) }
+        if (kwargs?.optBoolean("enable_thinking") == true) {
+            body.put("messages", toWire(steerForThinking(messages)))
+        }
 
         val text = StringBuilder()
         val calls = ToolCallAccumulator()
@@ -172,5 +175,37 @@ internal fun thinkingKwargs(thinking: String, effort: String): JSONObject? {
             .also { if (label != null) it.put("reasoning_effort", label) }
         else -> if (label != null) JSONObject().put("reasoning_effort", label) else null
     }
+}
+
+/**
+ * Encouragement that makes an enabled thinking block actually get used.
+ *
+ * `enable_thinking` only lets the template carry thinking; in a long
+ * conversation the model still frequently answers straight, leaving the
+ * reasoning field empty. The explicit sentence measurably raises the rate at
+ * which it reasons first, so the app says it when thinking is on — the same
+ * block the desktop harness injects.
+ */
+internal const val THINKING_STEERING: String =
+    "Thinking is enabled for this conversation: before every reply, reason through the " +
+        "request carefully inside your thinking — work out the facts, consider alternatives, " +
+        "verify anything you are unsure of — and only then answer. Do not reply without thinking first."
+
+/**
+ * Appends [THINKING_STEERING] to the leading system message, or inserts one
+ * at the front when the history has none (strict templates reject any system
+ * message that is not the first). The input list is not mutated.
+ */
+internal fun steerForThinking(messages: List<MessageDto>): List<MessageDto> {
+    if (messages.isNotEmpty() && messages.first().role == "system") {
+        val first = messages.first()
+        val merged = first.copy(content = if (first.content.isBlank()) {
+            THINKING_STEERING
+        } else {
+            first.content + "\n\n" + THINKING_STEERING
+        })
+        return listOf(merged) + messages.drop(1)
+    }
+    return listOf(MessageDto("system", THINKING_STEERING, null, null, null)) + messages
 }
 

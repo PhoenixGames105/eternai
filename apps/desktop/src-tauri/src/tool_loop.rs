@@ -17,6 +17,23 @@ use tauri::Emitter;
 
 const DESKTOP_FILE_CONTEXT: &str = "File tools use the gateway sandbox root (`.`), not the host or repository root. Paths must be relative to it; the only permitted desktop directories are `Journal/`, `memory/`, `inbox/`, and `images/`. Use those paths directly; no discovery is needed unless the user asks to inspect the available files. Never pass absolute paths. `list_dir` with an empty path lists the permitted root. `images/` holds pictures: the user's attachments and anything `generate_image` made. It is binary — never read or grep it; reference a picture by writing `[[images/<file>]]` in a message.";
 
+/// Encouragement that makes an enabled thinking block actually get used.
+///
+/// `enable_thinking` only lets the template carry thinking; in a long
+/// conversation the model still frequently answers straight, leaving the
+/// reasoning field empty. The explicit sentence measurably raises the rate
+/// at which it reasons first, so the harness says it when thinking is on.
+const THINKING_STEERING: &str = "Thinking is enabled for this conversation: before every reply, reason through the request carefully inside your thinking — work out the facts, consider alternatives, verify anything you are unsure of — and only then answer. Do not reply without thinking first.";
+
+/// True when the request asks the engine for thinking (`enable_thinking: true`).
+fn thinking_enabled(options: &Value) -> bool {
+    options
+        .get("chat_template_kwargs")
+        .and_then(|k| k.get("enable_thinking"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 /// How many of the most recent attachments are still sent as pictures.
 ///
 /// A single image costs over a thousand vision tokens, so re-sending every
@@ -428,6 +445,9 @@ pub async fn run<S: Sink + ?Sized>(
     if mode == ToolMode::Text {
         inject_instructions(&mut messages, &specs);
     }
+    if thinking_enabled(options) {
+        inject_system_block(&mut messages, THINKING_STEERING);
+    }
     inject_personality(&mut messages, personality)?;
     let prompt_len = messages.len();
 
@@ -679,6 +699,18 @@ async fn generate<S: Sink + ?Sized>(
     // serialization is a consistent proxy: the frontend folds the residual
     // template framing into its calibrated chars-per-token ratio.
     let prompt_chars = body.to_string().chars().count() as u64;
+
+    // Diagnostics: when ETERNAI_WIRE_DUMP names a directory, every generation
+    // body is written there so what the app actually sent can be inspected.
+    if let Some(dir) = std::env::var_os("ETERNAI_WIRE_DUMP") {
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or_default();
+        let _ = std::fs::write(dir.join(format!("wire_{stamp}_{id}.json")), body.to_string());
+    }
 
     let resp = conn
         .request(reqwest::Method::POST, "/v1/chat/completions")
@@ -1261,6 +1293,22 @@ mod tests {
         assert!(parse_sse_line("data: [DONE]").is_none());
         assert!(parse_sse_line("event: message").is_none());
         assert!(parse_sse_line(r#"data: {"choices":[{"delta":{}}]}"#).is_none());
+    }
+
+    #[test]
+    fn steering_is_only_injected_when_thinking_is_enabled() {
+        let on = json!({ "chat_template_kwargs": { "enable_thinking": true } });
+        let off = json!({ "chat_template_kwargs": { "enable_thinking": false } });
+        let none = json!({});
+        assert!(thinking_enabled(&on));
+        assert!(!thinking_enabled(&off));
+        assert!(!thinking_enabled(&none));
+
+        let mut messages = vec![ChatMessage::text("user", "hi")];
+        // The steering rides the same merge-into-first-system-message path as
+        // every other injected block.
+        inject_system_block(&mut messages, THINKING_STEERING);
+        assert!(messages[0].content.contains("before every reply"));
     }
 
     #[test]
