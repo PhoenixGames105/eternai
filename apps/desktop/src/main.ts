@@ -738,8 +738,27 @@ async function sendChat(text: string) {
   let finished = false;
   startSpeedWatch(id);
 
+  // The model's reasoning stream, shown dimmed above the reply while it
+  // arrives. Not part of the transcript: history is never rewritten with it.
+  let thinkingEl: HTMLElement | null = null;
+  let thinkingText = "";
+  const noteThinking = (chunk: string) => {
+    if (!thinkingEl) {
+      thinkingEl = document.createElement("div");
+      thinkingEl.className = "msg msg-thinking";
+      bubble.before(thinkingEl);
+    }
+    thinkingText += chunk;
+    thinkingEl.textContent = thinkingText;
+    chatLog.scrollTop = chatLog.scrollHeight;
+  };
+
   // One-shot listeners for this stream's correlation id.
   const offs = await Promise.all([
+    listen<DeltaEvent>("chat://thinking", (e) => {
+      if (e.payload.id !== id) return;
+      noteThinking(e.payload.delta);
+    }),
     listen<DeltaEvent>("chat://delta", (e) => {
       if (e.payload.id !== id) return;
       assistantText += e.payload.delta;

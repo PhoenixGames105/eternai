@@ -252,6 +252,9 @@ impl ToolCallAccumulator {
 struct Piece {
     delta: Value,
     content: Option<String>,
+    /// `delta.reasoning_content`: the model's thinking stream, emitted to the
+    /// shell as its own event so it can be shown (or ignored) separately.
+    thinking: Option<String>,
     /// `usage.completion_tokens` from the final chunk, when the engine was
     /// asked for it (`stream_options.include_usage`).
     usage: Option<u64>,
@@ -280,14 +283,24 @@ fn parse_sse_line(line: &str) -> Option<Piece> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let thinking = delta
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let has_calls = delta
         .get("tool_calls")
         .and_then(Value::as_array)
         .is_some_and(|a| !a.is_empty());
-    if content.is_none() && !has_calls && usage.is_none() {
+    if content.is_none() && thinking.is_none() && !has_calls && usage.is_none() {
         return None;
     }
-    Some(Piece { delta, content, usage })
+    Some(Piece {
+        delta,
+        content,
+        thinking,
+        usage,
+    })
 }
 
 // -- text-protocol gate -----------------------------------------------------
@@ -365,8 +378,9 @@ impl<'a> TextGate<'a> {
 /// Runs one user turn to completion, executing tools as the model asks.
 ///
 /// `messages` is the full history including the new prompt; `options` carries
-/// the per-request knobs (`model`, `temperature`). Text deltas and tool steps
-/// are emitted as `chat://delta` / `chat://tool` events keyed by `id`.
+/// the per-request knobs (`model`, `temperature`, `chat_template_kwargs`).
+/// Text deltas, the reasoning stream, and tool steps are emitted as
+/// `chat://delta` / `chat://thinking` / `chat://tool` events keyed by `id`.
 pub async fn run<S: Sink + ?Sized>(
     sink: &S,
     conn: &Conn,
@@ -736,6 +750,12 @@ async fn generate<S: Sink + ?Sized>(
                 tokens = piece.usage;
             }
             acc.absorb(&piece.delta);
+            // Thinking tokens are decoded tokens too: they start the decode
+            // clock and travel as their own event, never folded into the reply.
+            if let Some(t) = piece.thinking {
+                first_token.get_or_insert_with(std::time::Instant::now);
+                sink.emit("chat://thinking", json!({ "id": id, "delta": t }));
+            }
             let Some(text) = piece.content else { continue };
             first_token.get_or_insert_with(std::time::Instant::now);
             if mode == ToolMode::Text {
@@ -1241,6 +1261,19 @@ mod tests {
         assert!(parse_sse_line("data: [DONE]").is_none());
         assert!(parse_sse_line("event: message").is_none());
         assert!(parse_sse_line(r#"data: {"choices":[{"delta":{}}]}"#).is_none());
+    }
+
+    #[test]
+    fn sse_line_reads_the_reasoning_chunk() {
+        let piece = parse_sse_line(
+            r#"data: {"choices":[{"delta":{"reasoning_content":"hm"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(piece.thinking.as_deref(), Some("hm"));
+        assert!(piece.content.is_none());
+
+        // A chunk with neither content, thinking, calls, nor usage is dropped.
+        assert!(parse_sse_line(r#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#).is_none());
     }
 
     #[test]

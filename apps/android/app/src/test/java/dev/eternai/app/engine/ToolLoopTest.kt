@@ -23,7 +23,10 @@ class ToolLoopTest {
     // -- fakes ---------------------------------------------------------------
 
     /** Replies from a script, one per round, and records what it was asked. */
-    private class FakeEngine(private val replies: List<Reply>) : Engine {
+    private class FakeEngine(
+        private val replies: List<Reply>,
+        private val thinking: String = "",
+    ) : Engine {
         override val name = "fake"
         override val model = "fake-1b"
         val prompts = mutableListOf<List<MessageDto>>()
@@ -35,6 +38,7 @@ class ToolLoopTest {
         ): Reply {
             prompts += messages
             val reply = replies[minOf(prompts.size - 1, replies.lastIndex)]
+            thinking.takeIf { it.isNotEmpty() }?.let { onChunk(Chunk(it, thinking = true)) }
             reply.text.takeIf { it.isNotEmpty() }?.let { onChunk(Chunk(it)) }
             return reply
         }
@@ -215,6 +219,22 @@ class ToolLoopTest {
         assertEquals(listOf("a", "b"), outcome.steps.drop(1).map { it.toolCallId })
         assertEquals("""{"saved":true}""", outcome.steps[1].content)
         assertEquals("""{"saved":true}""", outcome.steps[2].content)
+    }
+
+    @Test
+    fun thinkingChunksStreamToTheirOwnCallbackAndStayOutOfTheAnswer() = runBlocking {
+        val engine = FakeEngine(listOf(reply("noted")), thinking = "hm…")
+        val prose = StringBuilder()
+        val thinking = StringBuilder()
+
+        ToolLoop(engine, FakeRunner(emptyList()), "turn-think").run(
+            history(),
+            onChunk = { prose.append(it) },
+            onThinking = { thinking.append(it) },
+        )
+
+        assertEquals("noted", prose.toString())
+        assertEquals("hm…", thinking.toString())
     }
 
     @Test

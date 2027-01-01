@@ -422,6 +422,8 @@ class ServerEdgeEngine(
                                 text.append(it)
                                 onChunk(Chunk(it))
                             }
+                            delta?.optStringOrNull("reasoning_content")?.takeIf { it.isNotEmpty() }
+                                ?.let { onChunk(Chunk(it, thinking = true)) }
                             delta?.let { calls.absorb(it) }
                         }
                     }

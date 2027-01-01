@@ -1884,7 +1884,17 @@ private fun BubbleRow(
                     modifier = Modifier.widthIn(max = 520.dp).then(menuModifier),
                 ) {
                     Column(Modifier.padding(12.dp)) {
-                        if (bubble.streaming && prose.isEmpty()) {
+                        if (bubble.thinking.isNotEmpty()) {
+                            // The live reasoning stream: presentational, dimmed, and
+                            // deliberately kept out of the reply text.
+                            Text(
+                                bubble.thinking,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(bottom = 6.dp),
+                            )
+                        }
+                        if (bubble.streaming && prose.isEmpty() && bubble.thinking.isEmpty()) {
                             Text("...", style = MaterialTheme.typography.bodyMedium)
                         } else {
                             MessageBody(prose)

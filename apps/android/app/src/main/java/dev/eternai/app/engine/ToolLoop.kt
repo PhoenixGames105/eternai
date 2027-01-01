@@ -45,6 +45,8 @@ class ToolLoop(
      * @param onChunk streams only the assistant's prose; tool traffic is
      *   reported separately by the caller's status text rather than mixed into
      *   the answer.
+     * @param onThinking streams the model's reasoning while it happens; like
+     *   tool traffic it is deliberately kept out of the answer.
      * @param onGenerate reports the engine immediately before each generation,
      *   so the caller can offer a way to stop one that is in flight.
      * @param stopRequested polled before each round; when it says true the loop
@@ -56,6 +58,7 @@ class ToolLoop(
         messages: List<MessageDto>,
         onTool: (ToolResult) -> Unit = {},
         onChunk: (String) -> Unit,
+        onThinking: (String) -> Unit = {},
         onGenerate: (Engine) -> Unit = {},
         stopRequested: () -> Boolean = { false },
     ): ToolOutcome {
@@ -76,7 +79,8 @@ class ToolLoop(
             }
             onGenerate(engine)
             val reply = engine.generate(working, tools) { chunk ->
-                if (chunk.text.isNotEmpty()) onChunk(chunk.text)
+                if (chunk.text.isEmpty()) return@generate
+                if (chunk.thinking) onThinking(chunk.text) else onChunk(chunk.text)
             }
             rounds++
             prose = reply.text

@@ -390,6 +390,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val failed: Boolean = false,
         /** Tool calls behind a [TOOL_GROUP] bubble, in the order they ran. */
         val steps: List<ToolStep> = emptyList(),
+        /** The model's reasoning, shown dimmed above the reply. Never stored. */
+        val thinking: String = "",
     )
 
     /**
@@ -1040,6 +1042,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     messages,
                     onTool = { result -> appendToolStep(turnId, result) },
                     onChunk = { delta -> appendDelta(turnId, delta) },
+                    onThinking = { delta -> appendThinking(turnId, delta) },
                     onGenerate = { activeEngine = it },
                     stopRequested = { stopping },
                 )
@@ -1668,6 +1671,19 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             if (index >= 0) {
                 val assistant = bubbles.removeAt(index)
                 bubbles += assistant.copy(text = assistant.text + delta)
+            }
+            state.copy(bubbles = bubbles)
+        }
+    }
+
+    private fun appendThinking(turnId: String, delta: String) {
+        if (delta.isEmpty()) return
+        _ui.update { state ->
+            val bubbles = state.bubbles.toMutableList()
+            val index = bubbles.indexOfLast { it.id == turnId && it.role == "assistant" }
+            if (index >= 0) {
+                val assistant = bubbles.removeAt(index)
+                bubbles += assistant.copy(thinking = assistant.thinking + delta)
             }
             state.copy(bubbles = bubbles)
         }

@@ -858,6 +858,7 @@ impl Turns {
 
 /// Runs one chat turn to completion, relaying progress to the frontend:
 ///   `chat://delta` `{ id, delta }`          assistant text
+///   `chat://thinking` `{ id, delta }`       the model's reasoning stream
 ///   `chat://tool`  `{ id, tool, ok, error }` one executed tool step
 ///   `chat://speed` `{ id, tokens, ms }`     decode measurement for the turn
 ///   `chat://usage` `{ id, chars, tokens }`  calibration sample for the prompt

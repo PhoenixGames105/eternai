@@ -53,6 +53,8 @@ class GatewayEngine(private val app: EternApplication) : Engine {
                     text.append(it)
                     onChunk(Chunk(it))
                 }
+                delta.optStringOrNull("reasoning_content")?.takeIf { it.isNotEmpty() }
+                    ?.let { onChunk(Chunk(it, thinking = true)) }
                 calls.absorb(delta)
             }
             coroutineContext.ensureActive()

@@ -4,8 +4,13 @@ import dev.eternai.app.tools.ToolCall
 import dev.eternai.core.MessageDto
 import org.json.JSONArray
 
-/** A chunk of a reply as it streams in. */
-data class Chunk(val text: String)
+/**
+ * A chunk of a reply as it streams in.
+ *
+ * [thinking] marks chunks from the model's reasoning stream (`delta.reasoning_content`),
+ * which is shown separately from the reply and never stored as part of it.
+ */
+data class Chunk(val text: String, val thinking: Boolean = false)
 
 /** Why a reply ended. */
 enum class Finish { Stop, Error, Cancelled }
