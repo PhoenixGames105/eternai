@@ -189,6 +189,24 @@ fn canonicalize_existing(path: &Path) -> Result<PathBuf, SandboxViolation> {
     }
 }
 
+/// Resolves a model-supplied tail under an alias directory with the same
+/// shape rules as [`Sandbox::resolve`], minus the allowlist containment (the
+/// alias is trusted by construction — it was derived from a companion root).
+/// Missing leaf components are tolerated exactly like [`canonicalize_existing`].
+fn resolve_under(alias: &Path, rest: &str) -> Result<PathBuf, SandboxViolation> {
+    let candidate = Path::new(rest);
+    for comp in candidate.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(SandboxViolation::Absolute(rest.to_string()))
+            }
+            Component::ParentDir => return Err(SandboxViolation::Traversal),
+            _ => {}
+        }
+    }
+    canonicalize_existing(&alias.join(candidate))
+}
+
 /// Why a path was refused. Serialized back to the model so it can correct
 /// itself; every variant is a policy refusal, not a server fault.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1077,6 +1095,10 @@ pub struct ToolRuntime {
     specs: Vec<ToolSpec>,
     sandbox: Sandbox,
     memory: MemoryStore,
+    /// When set, file tools treat `memory/` as this directory instead of the
+    /// shared sandbox's `memory/`: a companion-scoped runtime must never show
+    /// one companion the memory file of another. `None` on unscoped runtimes.
+    memory_alias: Option<PathBuf>,
     searcher: Arc<dyn WebSearcher>,
     fetcher: Arc<dyn PageFetcher>,
     generator: Arc<dyn ImageGenerator>,
@@ -1093,6 +1115,7 @@ impl ToolRuntime {
             specs: tools_for(profile),
             sandbox,
             memory,
+            memory_alias: None,
             searcher,
             fetcher: Arc::new(UnavailableFetcher),
             generator: Arc::new(UnavailableImageGenerator),
@@ -1112,18 +1135,57 @@ impl ToolRuntime {
         self
     }
 
-    /// A copy of this runtime whose `remember`/`recall` land in the memory
-    /// file under `root` (`<root>/memory/MEMORY.md`) instead of the sandbox
-    /// root's. Sandbox and backends are shared — only the memory target moves.
+    /// A copy of this runtime scoped to one companion whose data lives under
+    /// `root`: `remember`/`recall` land in `<root>/memory/MEMORY.md`, and the
+    /// file tools' `memory/` directory resolves there too, so the companion
+    /// never sees the shared memory. Everything else (sandbox, journal,
+    /// images) and all backends stay shared.
     pub fn with_memory_root(&self, root: &std::path::Path) -> CoreResult<Self> {
         Ok(ToolRuntime {
             specs: self.specs.clone(),
             sandbox: self.sandbox.clone(),
             memory: MemoryStore::new(root)?,
+            // Canonicalised so `display_scoped`'s prefix test matches the
+            // canonical paths `resolve_under` produces (the sandbox root is
+            // canonical the same way).
+            memory_alias: Some(
+                std::fs::canonicalize(root.join("memory"))
+                    .unwrap_or_else(|_| root.join("memory")),
+            ),
             searcher: self.searcher.clone(),
             fetcher: self.fetcher.clone(),
             generator: self.generator.clone(),
         })
+    }
+
+    /// Resolves a model-supplied path: `memory` and `memory/...` go to the
+    /// companion's own memory directory when this runtime is companion-scoped;
+    /// everything else uses the shared sandbox.
+    fn resolve_scoped(&self, requested: &str) -> Result<PathBuf, SandboxViolation> {
+        let trimmed = requested.trim().trim_start_matches("./");
+        if let Some(alias) = self.memory_alias.as_ref() {
+            match trimmed.strip_prefix("memory") {
+                Some(rest) if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') => {
+                    return resolve_under(alias, rest.trim_start_matches(['/', '\\']));
+                }
+                _ => {}
+            }
+        }
+        self.sandbox.resolve(requested)
+    }
+
+    /// The path to echo back for [resolve_scoped] results: companion memory
+    /// files keep the `memory/` prefix the model used.
+    fn display_scoped(&self, path: &Path) -> String {
+        if let Some(alias) = self.memory_alias.as_ref() {
+            if path == alias {
+                return "memory".to_string();
+            }
+            if let Ok(rest) = path.strip_prefix(alias) {
+                return format!("memory/{}", rest.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        display_rel(&self.sandbox, path)
     }
 
     /// Removes a tool from the advertised set, so `validate_call` refuses it
@@ -1199,7 +1261,7 @@ impl ToolRuntime {
     fn read_file(&self, args: &Value) -> Result<ToolResult, ToolError> {
         let start_line = arg_u64(args, "start_line");
         let end_line = arg_u64(args, "end_line");
-        let path = self.sandbox.resolve(arg_str(args, "path"))
+        let path = self.resolve_scoped(arg_str(args, "path"))
             .map_err(ToolError::sandbox)?;
         let bytes = std::fs::read(&path).map_err(|e| ToolError::execution(format!("{}: {e}", path.display())))?;
         let len = bytes.len() as u64;
@@ -1242,7 +1304,7 @@ impl ToolRuntime {
             }
         };
 
-        let mut out = json!({ "path": display_rel(&self.sandbox, &path), "content": content });
+        let mut out = json!({ "path": self.display_scoped(&path), "content": content });
         out.as_object_mut()
             .expect("json object")
             .extend(meta.as_object().expect("json object").clone());
@@ -1250,7 +1312,7 @@ impl ToolRuntime {
     }
 
     fn write_file(&self, args: &Value) -> Result<ToolResult, ToolError> {
-        let path = self.sandbox.resolve(arg_str(args, "path"))
+        let path = self.resolve_scoped(arg_str(args, "path"))
             .map_err(ToolError::sandbox)?;
         // Guardrail: `write_file` must not rewrite MEMORY.md — only `remember`
         // (append) and the consolidation primitive may touch it.
@@ -1275,7 +1337,7 @@ impl ToolRuntime {
         };
         result.map_err(|e| ToolError::execution(format!("{}: {e}", path.display())))?;
         Ok(ToolResult::new(json!({
-            "path": display_rel(&self.sandbox, &path),
+            "path": self.display_scoped(&path),
             "bytes_written": content.len(),
             "append": append
         })))
@@ -1288,9 +1350,9 @@ impl ToolRuntime {
             return Ok(ToolResult::new(json!({ "path": ".", "entries": items })));
         }
 
-        let path = self.sandbox.resolve(requested).map_err(ToolError::sandbox)?;
+        let path = self.resolve_scoped(requested).map_err(ToolError::sandbox)?;
         let items = self.list_entries(&path)?;
-        Ok(ToolResult::new(json!({ "path": display_rel(&self.sandbox, &path), "entries": items })))
+        Ok(ToolResult::new(json!({ "path": self.display_scoped(&path), "entries": items })))
     }
 
     fn list_root_entries(&self) -> Result<Vec<Value>, ToolError> {
@@ -1362,8 +1424,18 @@ impl ToolRuntime {
         let mut roots: Vec<PathBuf> = Vec::new();
         if requested.is_empty() || requested == "." {
             roots = self.sandbox.allowed.clone();
+            // On a companion-scoped runtime an unscoped walk must not sweep
+            // the shared memory alongside the companion's.
+            if let Some(alias) = self.memory_alias.as_ref() {
+                if let Some(pos) = roots
+                    .iter()
+                    .position(|d| d == &self.sandbox.root.join("memory"))
+                {
+                    roots[pos] = alias.clone();
+                }
+            }
         } else {
-            let path = self.sandbox.resolve(requested).map_err(ToolError::sandbox)?;
+            let path = self.resolve_scoped(requested).map_err(ToolError::sandbox)?;
             roots.push(path);
         }
 
@@ -1403,7 +1475,7 @@ impl ToolRuntime {
                     let haystack = lowered.as_deref().unwrap_or(line);
                     if haystack.contains(&needle) {
                         matches.push(json!({
-                            "path": display_rel(&self.sandbox, &file),
+                            "path": self.display_scoped(&file),
                             "line": idx + 1,
                             "text": line.trim_end()
                         }));
@@ -1816,6 +1888,57 @@ mod tests {
         assert!(sb.resolve("inbox/a/b/c.txt").is_ok());
         // A `.` component is harmless.
         assert!(sb.resolve("Journal/./today.txt").is_ok());
+    }
+
+    // -- companion scoping: `memory/` follows the companion, not the root ----
+
+    #[test]
+    fn companion_runtime_reads_and_writes_only_its_own_memory() {
+        let root = tempfile::TempDir::new().unwrap();
+        let shared = runtime(root.path(), DeviceProfile::Desktop);
+        let comp_root = root.path().join("companions").join("aria");
+        let companion = shared.with_memory_root(&comp_root).unwrap();
+
+        std::fs::write(root.path().join("memory").join("MEMORY.md"), b"shared fact\n").unwrap();
+        std::fs::write(comp_root.join("memory").join("MEMORY.md"), b"aria fact\n").unwrap();
+
+        // The companion sees its own memory through the standard path.
+        let read = companion
+            .execute(
+                tool::READ_FILE,
+                &json!({"path": "memory/MEMORY.md"}),
+                "m",
+                "t",
+                0,
+            )
+            .unwrap();
+        assert_eq!(read.content["content"].as_str().unwrap().trim(), "aria fact");
+        assert_eq!(read.content["path"].as_str().unwrap(), "memory/MEMORY.md");
+
+        // The unscoped runtime still sees the default memory.
+        let read_default = shared
+            .execute(
+                tool::READ_FILE,
+                &json!({"path": "memory/MEMORY.md"}),
+                "m",
+                "t",
+                0,
+            )
+            .unwrap();
+        assert_eq!(read_default.content["content"].as_str().unwrap().trim(), "shared fact");
+
+        // A write through the companion lands in the companion's directory.
+        companion
+            .execute(
+                tool::WRITE_FILE,
+                &json!({"path": "memory/notes.txt", "content": "aria note"}),
+                "m",
+                "t",
+                0,
+            )
+            .unwrap();
+        assert!(comp_root.join("memory").join("notes.txt").exists());
+        assert!(!root.path().join("memory").join("notes.txt").exists());
     }
 
     #[test]

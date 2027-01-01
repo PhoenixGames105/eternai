@@ -1899,6 +1899,10 @@ async function deleteCompanion(c: CompanionRow) {
     const res = (await invoke("companions_delete", { conn, id: c.id })) as {
       turns_deleted?: number;
     };
+    // The per-companion personality cache outlives the id: without this, a
+    // companion recreated under the same id would resurrect the deleted one's
+    // personality (and sync it back to the gateway).
+    localStorage.removeItem(personalityStorageKey(c.id));
     setCompanionStatus("ok", `Deleted ${c.name} (${res.turns_deleted ?? 0} turns).`);
     if (activeCompanionId === c.id) {
       await switchToCompanion(DEFAULT_COMPANION_ID);

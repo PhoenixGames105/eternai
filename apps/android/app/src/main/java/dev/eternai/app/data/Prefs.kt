@@ -377,6 +377,19 @@ class Prefs(context: Context) {
         if (companionId == "default") personalityUpdatedAt
         else sp.getLong("personality_${companionId}_updated_at", 0L)
 
+    /**
+     * Drops a deleted companion's cached personality. Without this a companion
+     * recreated under the same id would read (and eventually sync back) the
+     * deleted one's personality instead of starting clean.
+     */
+    fun clearCompanion(id: String) {
+        if (id == "default") return
+        sp.edit()
+            .remove("personality_$id")
+            .remove("personality_${id}_updated_at")
+            .apply()
+    }
+
     fun savePersonalityFor(companionId: String, value: String, updatedAt: Long) {
         require(value.codePointCount(0, value.length) <= MAX_PERSONALITY_CHARS) {
             "personality must be $MAX_PERSONALITY_CHARS characters or fewer"

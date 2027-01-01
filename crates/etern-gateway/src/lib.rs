@@ -900,7 +900,8 @@ async fn handle_tools_execute(
 
     // File I/O and the blocking SearXNG client must not run on an async worker.
     // The default companion shares the global runtime; a named one gets a
-    // copy with its memory re-anchored so `remember`/`recall` stay scoped.
+    // copy with its memory re-anchored (memory tools AND `memory/` file
+    // access) so a companion never reads another one's memory.
     let runtime = state.tools.clone();
     let runtime = match crate::memory_api::companion_or_default(req.companion_id.as_deref()) {
         companion if companion != etern_core::DEFAULT_COMPANION_ID => {

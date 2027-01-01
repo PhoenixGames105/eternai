@@ -118,14 +118,19 @@ class CompanionRegistry(private val dir: File) {
      * phone. Local companions never seen by the gateway — created while
      * offline — are kept untouched. Returns the ids removed remotely.
      */
-    fun applyGatewayList(remote: List<CompanionInfo>): Set<String> {
+    fun applyGatewayList(prefs: Prefs, remote: List<CompanionInfo>): Set<String> {
         val remoteIds = remote.map { it.id }.toSet()
         val local = list()
         val removedIds = local
             .filter { it.registered && it.id != DEFAULT_ID && it.id !in remoteIds }
             .map { it.id }
             .toSet()
-        removedIds.forEach { companionDir(it).deleteRecursively() }
+        // Files are not the whole story: the cached personality in prefs
+        // would otherwise resurface if the id is ever reused.
+        removedIds.forEach {
+            companionDir(it).deleteRecursively()
+            prefs.clearCompanion(it)
+        }
         val kept = local.filterNot { it.id in removedIds }
         // A kept companion the gateway now also knows flips to registered.
         val merged = kept.map { if (it.id in remoteIds) it.copy(registered = true) else it }
@@ -152,6 +157,7 @@ class CompanionRegistry(private val dir: File) {
         require(companion.id != DEFAULT_ID) { "the default companion cannot be deleted" }
         registryFile.writeText((list() - companion).toJson())
         companionDir(companion.id).deleteRecursively()
+        prefs.clearCompanion(companion.id)
         // Fall back to default if the deleted one was active.
         if (activeId(prefs) == companion.id) prefs.activeCompanionId = DEFAULT_ID
     }

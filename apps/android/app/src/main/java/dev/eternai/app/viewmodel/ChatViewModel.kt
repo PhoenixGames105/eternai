@@ -314,7 +314,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         registered = true,
                     )
                 }
-                val removed = eternApp.companions.applyGatewayList(remote)
+                val removed = eternApp.companions.applyGatewayList(prefs, remote)
                 if (removed.isNotEmpty()) {
                     // A remotely deleted companion must not stay pointed at by
                     // prefs once its directory is gone.

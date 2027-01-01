@@ -1,8 +1,8 @@
 package dev.eternai.app.tools
 
-import android.content.Context
 import android.util.Log
 import dev.eternai.app.EternApplication
+import dev.eternai.app.data.CompanionRegistry
 import dev.eternai.core.EdgeTools
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -18,26 +18,45 @@ import org.json.JSONObject
  * UniFFI, so the sandbox rules and the result shapes are the same code the
  * desktop runs and cannot drift from it.
  */
-class EdgeToolRunner(context: Context) : ToolRunner {
+class EdgeToolRunner(private val app: EternApplication) : ToolRunner {
 
     override val label: String = "edge"
 
-    private val tools: EdgeTools? = runCatching {
-        EdgeTools(context.filesDir.absolutePath)
-    }.onFailure { e ->
-        // A missing native library must not take the chat down with it.
-        Log.e(TAG, "edge tool runtime unavailable", e)
-    }.getOrNull()
+    /**
+     * The runtime is rooted at the *active companion's* data directory, not
+     * the app-wide filesDir: a non-default companion's `remember`/`recall`
+     * and `memory/` file access must land in its own directory, never the
+     * default companion's. Rebuilt when the directory changes (a companion
+     * switch); a missing native library leaves it null so the chat survives.
+     */
+    @Volatile private var cachedRoot: String? = null
+    @Volatile private var cachedTools: EdgeTools? = null
+
+    private fun tools(): EdgeTools? {
+        val root = app.companions.dataDir(app.context.activeId).absolutePath
+        cachedTools?.let { if (cachedRoot == root) return it }
+        val built = runCatching {
+            EdgeTools(root)
+        }.onFailure { e ->
+            // A missing native library must not take the chat down with it.
+            Log.e(TAG, "edge tool runtime unavailable", e)
+        }.getOrNull()
+        if (built != null) {
+            cachedTools = built
+            cachedRoot = root
+        }
+        return built
+    }
 
     override suspend fun definitions(): JSONArray? = withContext(Dispatchers.IO) {
-        runCatching { JSONArray(tools?.definitions() ?: "[]") }
+        runCatching { JSONArray(tools()?.definitions() ?: "[]") }
             .onFailure { Log.w(TAG, "edge tool definitions unreadable: ${it.message}") }
             .getOrNull()
     }
 
     override suspend fun execute(calls: List<ToolCall>): List<ToolResult> =
         withContext(Dispatchers.IO) {
-            val runtime = tools
+            val runtime = tools()
                 ?: return@withContext calls.map { unavailable(it) }
             val now = System.currentTimeMillis()
             calls.map { call ->
@@ -125,7 +144,15 @@ class GatewayToolRunner(
             val body = JSONObject()
                 .put("model", app.probe.state.value.health?.model ?: "unknown")
                 .put("turn_id", turnId)
-                .put(
+            // Without this the gateway defaults every call to the default
+            // companion: remember/recall would land in the wrong memory file
+            // and a non-default companion would effectively share the
+            // default's memory with every other profile.
+            val companionId = app.context.activeId
+            if (companionId.isNotEmpty() && companionId != CompanionRegistry.DEFAULT_ID) {
+                body.put("companion_id", companionId)
+            }
+            body.put(
                     "calls",
                     JSONArray().apply {
                         calls.forEach { put(JSONObject().put("name", it.name).put("arguments", JSONObject(it.arguments)).put("id", it.id)) }
