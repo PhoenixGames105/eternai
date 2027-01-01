@@ -477,6 +477,7 @@ pub async fn run<S: Sink + ?Sized>(
         let wire = wire_messages(conn, &messages, vision, &mut image_cache).await;
         let gen = generate(sink, conn, &wire, options, id, mode, &specs, cancel).await?;
         let (text, native_calls, halted) = (gen.text, gen.calls, gen.halted);
+        let reasoning = gen.reasoning;
         prompt_chars = gen.prompt_chars;
         if let Some(t) = gen.tokens {
             total_tokens = Some(total_tokens.unwrap_or(0) + t);
@@ -511,7 +512,9 @@ pub async fn run<S: Sink + ?Sized>(
             // user got, and it belongs in the exchange — otherwise the journal
             // holds the question with no reply at all.
             if !reply.trim().is_empty() {
-                messages.push(ChatMessage::text("assistant", &reply));
+                let mut m = ChatMessage::text("assistant", &reply);
+                m.reasoning_content = reasoning.filter(|r| !r.trim().is_empty());
+                messages.push(m);
             }
             return Ok(stopped(
                 prompt,
@@ -528,8 +531,12 @@ pub async fn run<S: Sink + ?Sized>(
             // The closing line belongs in the exchange: it is the only answer
             // the journal and the edge window will ever see for this turn.
             // Under the text protocol it is the stripped prose, so a stray
-            // protocol line is never stored.
-            messages.push(ChatMessage::text("assistant", &reply));
+            // protocol line is never stored. The reasoning rides along: a
+            // thinking model needs to see its own past thinking in the
+            // history, or the next turns answer straight and skip the block.
+            let mut assistant = ChatMessage::text("assistant", &reply);
+            assistant.reasoning_content = reasoning.filter(|r| !r.trim().is_empty());
+            messages.push(assistant);
             let mut exchange = prompt;
             exchange.extend(messages.split_off(prompt_len));
             return Ok(Outcome {
@@ -552,9 +559,14 @@ pub async fn run<S: Sink + ?Sized>(
                 name: None,
                 tool_calls: Some(to_wire_array(&calls)),
                 tool_call_id: None,
+                reasoning_content: reasoning.filter(|r| !r.trim().is_empty()),
             },
             // Under the text protocol the request already *is* the text.
-            ToolMode::Text | ToolMode::None => ChatMessage::text("assistant", &text),
+            ToolMode::Text | ToolMode::None => {
+                let mut m = ChatMessage::text("assistant", &text);
+                m.reasoning_content = reasoning.filter(|r| !r.trim().is_empty());
+                m
+            }
         });
 
         let mut results = execute(conn, id, companion, &calls).await?;
@@ -584,6 +596,7 @@ pub async fn run<S: Sink + ?Sized>(
                     name: Some(call.function.name.clone()),
                     tool_calls: None,
                     tool_call_id: Some(call.id.clone()),
+                    reasoning_content: None,
                 },
                 // The text protocol has no tool role, so results arrive as a
                 // user turn labelled with the tool that produced them.
@@ -656,6 +669,8 @@ fn stopped(
 struct Generation {
     text: String,
     calls: Vec<ToolCall>,
+    /// The model's reasoning stream for this round, when it sent one.
+    reasoning: Option<String>,
     /// The stream was stopped mid-token; the text is not a finished reply.
     halted: bool,
     /// JSON size in characters of the body sent, for calibration.
@@ -736,6 +751,10 @@ async fn generate<S: Sink + ?Sized>(
     let mut buf = String::new();
     let mut stream = Box::pin(resp.bytes_stream());
     let mut halted = false;
+    // Reasoning is kept for the record: it is stored with the assistant
+    // message and replayed on later turns so the model sees real thinking in
+    // its history instead of empty think blocks.
+    let mut reasoning = String::new();
     // Decode timing starts at the first *content* token, not the first chunk:
     // prompt evaluation and tool-call fragments are not generation speed.
     let mut first_token: Option<std::time::Instant> = None;
@@ -786,6 +805,7 @@ async fn generate<S: Sink + ?Sized>(
             // clock and travel as their own event, never folded into the reply.
             if let Some(t) = piece.thinking {
                 first_token.get_or_insert_with(std::time::Instant::now);
+                reasoning.push_str(&t);
                 sink.emit("chat://thinking", json!({ "id": id, "delta": t }));
             }
             let Some(text) = piece.content else { continue };
@@ -817,6 +837,7 @@ async fn generate<S: Sink + ?Sized>(
     Ok(Generation {
         text: raw,
         calls: acc.calls(),
+        reasoning: (!reasoning.is_empty()).then_some(reasoning),
         halted,
         prompt_chars,
         tokens,
@@ -915,6 +936,11 @@ async fn wire_messages(
         }
         if let Some(id) = &message.tool_call_id {
             value["tool_call_id"] = json!(id);
+        }
+        // An assistant turn's reasoning is replayed so the engine's template
+        // renders real `<think>` blocks in the history instead of empty ones.
+        if let Some(r) = &message.reasoning_content {
+            value["reasoning_content"] = json!(r);
         }
         out.push(value);
     }

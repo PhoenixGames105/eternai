@@ -50,6 +50,11 @@ pub struct ChatMessage {
     pub tool_calls: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// An assistant message's reasoning. Replayed as `reasoning_content` so a
+    /// thinking model keeps its history of real thinking turns instead of
+    /// copying a history of empty `<think></think>` blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 impl ChatMessage {
@@ -60,6 +65,7 @@ impl ChatMessage {
             name: None,
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         }
     }
 }
@@ -1047,6 +1053,9 @@ pub fn recordable_turn(turn_id: &str, exchange: &[ChatMessage]) -> Option<Value>
             if let Some(id) = &m.tool_call_id {
                 obj["tool_call_id"] = json!(id);
             }
+            if let Some(r) = &m.reasoning_content {
+                obj["reasoning_content"] = json!(r);
+            }
             obj
         })
         .collect();
@@ -1257,6 +1266,7 @@ mod tests {
                 name: None,
                 tool_calls: Some(json!([{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.md\"}"}}])),
                 tool_call_id: None,
+                reasoning_content: None,
             },
             ChatMessage {
                 role: "tool".into(),
@@ -1264,6 +1274,7 @@ mod tests {
                 name: Some("read_file".into()),
                 tool_calls: None,
                 tool_call_id: Some("c1".into()),
+                reasoning_content: None,
             },
             msg("assistant", "Your note says: note text"),
         ];
@@ -1285,6 +1296,20 @@ mod tests {
         assert!(recordable_turn("t", &[msg("user", "hi")]).is_none());
         assert!(recordable_turn("t", &[msg("assistant", "   ")]).is_none());
         assert!(recordable_turn("t", &[msg("assistant", "no prompt")]).is_none());
+    }
+
+    #[test]
+    fn a_reasoned_answer_is_recorded_with_its_reasoning() {
+        let exchange = vec![
+            msg("user", "think about this"),
+            ChatMessage {
+                reasoning_content: Some("weigh the options".into()),
+                ..msg("assistant", "done")
+            },
+        ];
+        let payload = recordable_turn("t", &exchange).unwrap();
+        let messages = payload["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["reasoning_content"], "weigh the options");
     }
 
     #[test]

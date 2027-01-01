@@ -23,6 +23,12 @@ data class Reply(
     val error: String? = null,
     /** Tool calls the model asked for in this round; empty for a plain answer. */
     val toolCalls: List<ToolCall> = emptyList(),
+    /**
+     * The model's reasoning for this round, when it streamed one. Stored with
+     * the assistant message and replayed as `reasoning_content` so a thinking
+     * model sees real thinking in its history and keeps thinking.
+     */
+    val reasoning: String = "",
 )
 
 /**

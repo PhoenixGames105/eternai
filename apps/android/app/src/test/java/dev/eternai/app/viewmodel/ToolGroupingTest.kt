@@ -1,4 +1,4 @@
-package dev.eternai.app.viewmodel
+﻿package dev.eternai.app.viewmodel
 
 import dev.eternai.app.sync.ConversationTurn
 import dev.eternai.core.MessageDto
@@ -17,7 +17,7 @@ import org.junit.Test
 class ToolGroupingTest {
 
     private fun msg(role: String, content: String, name: String? = null) =
-        MessageDto(role, content, name, null, null)
+        MessageDto(role, content, name, null, null, null)
 
     /** Successes reach the model as the tool's own payload, unwrapped. */
     private fun ok(name: String, payload: String) = msg("tool", payload, name)

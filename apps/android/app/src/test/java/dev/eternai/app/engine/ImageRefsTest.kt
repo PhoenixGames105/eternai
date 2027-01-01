@@ -84,7 +84,7 @@ class ImageRefsTest {
     @Test
     fun a_vision_request_sends_the_picture_and_drops_the_marker() {
         val wire = wireMessages(
-            listOf(MessageDto("user", "what is in this [[images/a.png]]", null, null, null)),
+            listOf(MessageDto("user", "what is in this [[images/a.png]]", null, null, null, null)),
             vision = true,
             dataUrl = ::url,
         )
@@ -98,7 +98,7 @@ class ImageRefsTest {
     @Test
     fun a_non_vision_engine_gets_the_plain_string() {
         val wire = wireMessages(
-            listOf(MessageDto("user", "what is in this [[images/a.png]]", null, null, null)),
+            listOf(MessageDto("user", "what is in this [[images/a.png]]", null, null, null, null)),
             vision = false,
             dataUrl = ::url,
         )
@@ -108,7 +108,7 @@ class ImageRefsTest {
     @Test
     fun a_missing_picture_degrades_to_prose_instead_of_failing() {
         val wire = wireMessages(
-            listOf(MessageDto("user", "look [[images/gone.png]] please", null, null, null)),
+            listOf(MessageDto("user", "look [[images/gone.png]] please", null, null, null, null)),
             vision = true,
             dataUrl = { null },
         )
@@ -117,7 +117,7 @@ class ImageRefsTest {
 
     @Test
     fun only_the_newest_pictures_are_re_sent() {
-        val messages = (1..6).map { MessageDto("user", "shot $it [[images/$it.png]]", null, null, null) }
+        val messages = (1..6).map { MessageDto("user", "shot $it [[images/$it.png]]", null, null, null, null) }
         val wire = wireMessages(messages, vision = true, dataUrl = ::url)
         // The four newest carry a multimodal array; the two oldest are reduced to
         // their prose, marker and all, exactly as the desktop shell does it.
@@ -133,8 +133,8 @@ class ImageRefsTest {
         val calls = """[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{}"}}]"""
         val wire = wireMessages(
             listOf(
-                MessageDto("assistant", "", null, calls, null),
-                MessageDto("tool", "ok", "read_file", null, "c1"),
+                MessageDto("assistant", "", null, calls, null, null),
+                MessageDto("tool", "ok", "read_file", null, "c1", null),
             ),
             vision = true,
             dataUrl = ::url,

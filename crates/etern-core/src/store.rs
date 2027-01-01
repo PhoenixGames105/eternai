@@ -38,13 +38,14 @@ CREATE INDEX IF NOT EXISTS idx_turns_ts ON turns (ts);
 CREATE INDEX IF NOT EXISTS idx_turns_companion ON turns (companion_id);
 
 CREATE TABLE IF NOT EXISTS messages (
-    turn_id      TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
-    ordinal      INTEGER NOT NULL,
-    role         TEXT NOT NULL,
-    content      TEXT NOT NULL,
-    name         TEXT,
-    tool_calls   TEXT,
-    tool_call_id TEXT,
+    turn_id           TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+    ordinal           INTEGER NOT NULL,
+    role              TEXT NOT NULL,
+    content           TEXT NOT NULL,
+    name              TEXT,
+    tool_calls        TEXT,
+    tool_call_id      TEXT,
+    reasoning_content TEXT,
     PRIMARY KEY (turn_id, ordinal)
 );
 
@@ -119,6 +120,17 @@ fn migrate(conn: &Connection) -> CoreResult<()> {
         conn.execute_batch(
             "ALTER TABLE turns ADD COLUMN companion_id TEXT NOT NULL DEFAULT 'default';",
         )?;
+    }
+    // Same story for `messages.reasoning_content`: old files predate the column
+    // and `CREATE TABLE IF NOT EXISTS` never adds it. The harness replays an
+    // assistant turn's reasoning from here, which is what keeps a thinking model
+    // thinking across turns.
+    let has_reasoning = has_table
+        && conn
+            .prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'reasoning_content'")?
+            .exists([])?;
+    if has_table && !has_reasoning {
+        conn.execute_batch("ALTER TABLE messages ADD COLUMN reasoning_content TEXT;")?;
     }
     Ok(())
 }
@@ -270,8 +282,8 @@ impl Store {
 
         for (i, m) in turn.messages.iter().enumerate() {
             tx.execute(
-                "INSERT INTO messages (turn_id, ordinal, role, content, name, tool_calls, tool_call_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO messages (turn_id, ordinal, role, content, name, tool_calls, tool_call_id, reasoning_content)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     id,
                     i as i64,
@@ -279,7 +291,8 @@ impl Store {
                     m.content,
                     m.name,
                     m.tool_calls,
-                    m.tool_call_id
+                    m.tool_call_id,
+                    m.reasoning_content
                 ],
             )?;
             if let Some(text) = indexable_text(m) {
@@ -857,7 +870,7 @@ fn turn_by_rowid(conn: &Connection, rowid: i64) -> CoreResult<Option<Turn>> {
 
     if let Some(t) = turn.as_mut() {
         let mut stmt = conn.prepare(
-            "SELECT role, content, name, tool_calls, tool_call_id FROM messages
+            "SELECT role, content, name, tool_calls, tool_call_id, reasoning_content FROM messages
              WHERE turn_id = ?1 ORDER BY ordinal ASC",
         )?;
         t.messages = stmt
@@ -868,6 +881,7 @@ fn turn_by_rowid(conn: &Connection, rowid: i64) -> CoreResult<Option<Turn>> {
                     name: r.get(2)?,
                     tool_calls: r.get(3)?,
                     tool_call_id: r.get(4)?,
+                    reasoning_content: r.get(5)?,
                 })
             })?
             .filter_map(Result::ok)

@@ -787,7 +787,7 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_etern_ffi_fn_func_mint_turn_id(uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_etern_ffi_fn_func_new_chat_turn(`turnId`: RustBuffer.ByValue,`userText`: RustBuffer.ByValue,`assistantText`: RustBuffer.ByValue,`engine`: RustBuffer.ByValue,`model`: RustBuffer.ByValue,`deviceId`: RustBuffer.ByValue,`seq`: Long,`ts`: Long,`toolMessages`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_etern_ffi_fn_func_new_chat_turn(`turnId`: RustBuffer.ByValue,`userText`: RustBuffer.ByValue,`assistantText`: RustBuffer.ByValue,`engine`: RustBuffer.ByValue,`model`: RustBuffer.ByValue,`deviceId`: RustBuffer.ByValue,`seq`: Long,`ts`: Long,`toolMessages`: RustBuffer.ByValue,`reasoning`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_etern_ffi_fn_func_pair_request_json(`code`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -945,7 +945,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_etern_ffi_checksum_func_mint_turn_id() and 0xFFFF) != 43521) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_etern_ffi_checksum_func_new_chat_turn() and 0xFFFF) != 52657) {
+    if ((lib.uniffi_etern_ffi_checksum_func_new_chat_turn() and 0xFFFF) != 11570) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_etern_ffi_checksum_func_pair_request_json() and 0xFFFF) != 1606) {
@@ -2177,6 +2177,12 @@ data class MessageDto (
     var `toolCalls`: kotlin.String?
     , 
     var `toolCallId`: kotlin.String?
+    , 
+    /**
+     * An assistant message's reasoning, when the model streamed one. Replayed
+     * as `reasoning_content` so a thinking model keeps thinking across turns.
+     */
+    var `reasoningContent`: kotlin.String?
     
 ){
     
@@ -2198,6 +2204,7 @@ public object FfiConverterTypeMessageDto: FfiConverterRustBuffer<MessageDto> {
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -2206,7 +2213,8 @@ public object FfiConverterTypeMessageDto: FfiConverterRustBuffer<MessageDto> {
             FfiConverterString.allocationSize(value.`content`) +
             FfiConverterOptionalString.allocationSize(value.`name`) +
             FfiConverterOptionalString.allocationSize(value.`toolCalls`) +
-            FfiConverterOptionalString.allocationSize(value.`toolCallId`)
+            FfiConverterOptionalString.allocationSize(value.`toolCallId`) +
+            FfiConverterOptionalString.allocationSize(value.`reasoningContent`)
     )
 
     override fun write(value: MessageDto, buf: ByteBuffer) {
@@ -2215,6 +2223,7 @@ public object FfiConverterTypeMessageDto: FfiConverterRustBuffer<MessageDto> {
             FfiConverterOptionalString.write(value.`name`, buf)
             FfiConverterOptionalString.write(value.`toolCalls`, buf)
             FfiConverterOptionalString.write(value.`toolCallId`, buf)
+            FfiConverterOptionalString.write(value.`reasoningContent`, buf)
     }
 }
 
@@ -3243,7 +3252,7 @@ public object FfiConverterSequenceTypeTurnDto: FfiConverterRustBuffer<List<TurnD
          * `ts` is passed in rather than read from the clock so the caller can write the
          * outbox line and stamp the UI from one value.
          */
-    @Throws(EternException::class) fun `newChatTurn`(`turnId`: kotlin.String, `userText`: kotlin.String, `assistantText`: kotlin.String, `engine`: kotlin.String, `model`: kotlin.String, `deviceId`: kotlin.String, `seq`: kotlin.Long, `ts`: kotlin.Long, `toolMessages`: List<MessageDto>): TurnDto {
+    @Throws(EternException::class) fun `newChatTurn`(`turnId`: kotlin.String, `userText`: kotlin.String, `assistantText`: kotlin.String, `engine`: kotlin.String, `model`: kotlin.String, `deviceId`: kotlin.String, `seq`: kotlin.Long, `ts`: kotlin.Long, `toolMessages`: List<MessageDto>, `reasoning`: kotlin.String?): TurnDto {
             return FfiConverterTypeTurnDto.lift(
     uniffiRustCallWithError(EternException) { _status ->
     UniffiLib.uniffi_etern_ffi_fn_func_new_chat_turn(
@@ -3257,7 +3266,8 @@ public object FfiConverterSequenceTypeTurnDto: FfiConverterRustBuffer<List<TurnD
         FfiConverterString.lower(`deviceId`),
         FfiConverterLong.lower(`seq`),
         FfiConverterLong.lower(`ts`),
-        FfiConverterSequenceTypeMessageDto.lower(`toolMessages`),_status)
+        FfiConverterSequenceTypeMessageDto.lower(`toolMessages`),
+        FfiConverterOptionalString.lower(`reasoning`),_status)
 }
     )
     }

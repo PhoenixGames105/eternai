@@ -1035,7 +1035,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val messages = buildList {
                     PersonalityPrompt.message(activePersonality)?.let(::add)
                     addAll(promptMessages)
-                    add(MessageDto("user", text, null, null, null))
+                    add(MessageDto("user", text, null, null, null, null))
                 }
                 // StateFlow.update is atomic, so the stream callback can stay on the IO thread.
                 val outcome = ToolLoop(engine, runner, turnId).run(
@@ -1741,6 +1741,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 seq = seq,
                 ts = ts,
                 toolMessages = outcome.steps,
+                // The final answer's reasoning rides into the store so every
+                // later request replays it and the model keeps thinking.
+                reasoning = outcome.reasoning.ifBlank { null },
             )
         }.getOrElse { e ->
             _ui.update { it.copy(notice = describeError("could not record turn", e)) }

@@ -17,6 +17,7 @@ internal fun parseTranscriptTurns(body: String): List<TurnDto> {
                 message.optionalString("name"),
                 message.optionalString("tool_calls"),
                 message.optionalString("tool_call_id"),
+                message.optionalString("reasoning_content"),
             )
         }
         TurnDto(

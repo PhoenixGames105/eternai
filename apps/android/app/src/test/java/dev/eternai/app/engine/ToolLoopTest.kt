@@ -1,4 +1,4 @@
-package dev.eternai.app.engine
+﻿package dev.eternai.app.engine
 
 import dev.eternai.app.tools.ToolCall
 import dev.eternai.app.tools.ToolResult
@@ -77,7 +77,7 @@ class ToolLoopTest {
             payload = """{"code":"network","message":"gateway unreachable"}""",
         )
 
-    private fun history() = listOf(MessageDto(role = "user", content = "remind me to buy milk", name = null, toolCalls = null, toolCallId = null))
+    private fun history() = listOf(MessageDto(role = "user", content = "remind me to buy milk", name = null, toolCalls = null, toolCallId = null, reasoningContent = null))
 
     // -- tests ---------------------------------------------------------------
 
@@ -223,7 +223,7 @@ class ToolLoopTest {
 
     @Test
     fun thinkingChunksStreamToTheirOwnCallbackAndStayOutOfTheAnswer() = runBlocking {
-        val engine = FakeEngine(listOf(reply("noted")), thinking = "hm…")
+        val engine = FakeEngine(listOf(reply("noted")), thinking = "hmâ€¦")
         val prose = StringBuilder()
         val thinking = StringBuilder()
 
@@ -234,7 +234,44 @@ class ToolLoopTest {
         )
 
         assertEquals("noted", prose.toString())
-        assertEquals("hm…", thinking.toString())
+        assertEquals("hmâ€¦", thinking.toString())
+    }
+
+    @Test
+    fun reasoningTravelsWithEveryAssistantTurnItAccompanied() = runBlocking {
+        fun reasoned(text: String, reasoning: String, vararg calls: ToolCall) =
+            Reply(
+                text = text,
+                finish = Finish.Stop,
+                engine = "fake",
+                model = "fake-1b",
+                toolCalls = calls.toList(),
+                reasoning = reasoning,
+            )
+
+        val engine = FakeEngine(
+            listOf(
+                reasoned("let me save that", "which reminder?", call()),
+                reasoned("saved it", "nothing else needed"),
+            )
+        )
+        val runner = FakeRunner(listOf(listOf(success())))
+
+        val outcome = ToolLoop(engine, runner, "turn-r").run(history(), onChunk = {})
+
+        // The final reply keeps its reasoning for the persisted turn...
+        assertEquals("nothing else needed", outcome.reasoning)
+        // ...and so does the intermediate tool-call message, so the model sees
+        // real thinking in its history on the next round.
+        val request = outcome.steps[0]
+        assertEquals("assistant", request.role)
+        assertEquals("which reminder?", request.reasoningContent)
+        assertEquals(
+            "which reminder?",
+            engine.prompts[1].single { it.role == "assistant" }.reasoningContent,
+        )
+        // The tool result itself carries none.
+        assertNull(outcome.steps[1].reasoningContent)
     }
 
     @Test

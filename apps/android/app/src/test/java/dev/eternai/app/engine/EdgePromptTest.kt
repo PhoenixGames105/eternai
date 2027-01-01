@@ -1,4 +1,4 @@
-package dev.eternai.app.engine
+﻿package dev.eternai.app.engine
 
 import dev.eternai.core.MessageDto
 import org.json.JSONArray
@@ -26,7 +26,7 @@ class EdgePromptTest {
         name: String? = null,
         toolCalls: String? = null,
         toolCallId: String? = null,
-    ) = MessageDto(role, content, name, toolCalls, toolCallId)
+    ) = MessageDto(role, content, name, toolCalls, toolCallId, null)
 
     @Test
     fun instructionsAreAppendedToAnExistingSystemMessage() {

@@ -47,6 +47,9 @@ class GatewayEngine(private val app: EternApplication) : Engine {
         }
 
         val text = StringBuilder()
+        // Kept for the record: it rides back on later requests as
+        // `reasoning_content` so the model's history holds real thinking.
+        val reasoning = StringBuilder()
         val calls = ToolCallAccumulator()
         try {
             app.gateway.chatStream(device, body.toString()) { payload ->
@@ -57,11 +60,21 @@ class GatewayEngine(private val app: EternApplication) : Engine {
                     onChunk(Chunk(it))
                 }
                 delta.optStringOrNull("reasoning_content")?.takeIf { it.isNotEmpty() }
-                    ?.let { onChunk(Chunk(it, thinking = true)) }
+                    ?.let {
+                        reasoning.append(it)
+                        onChunk(Chunk(it, thinking = true))
+                    }
                 calls.absorb(delta)
             }
             coroutineContext.ensureActive()
-            Reply(text.toString(), Finish.Stop, name, model, toolCalls = calls.result())
+            Reply(
+                text.toString(),
+                Finish.Stop,
+                name,
+                model,
+                toolCalls = calls.result(),
+                reasoning = reasoning.toString(),
+            )
         } catch (e: GatewayException) {
             Log.w(TAG, "gateway chat failed: ${e.message}")
             Reply(text.toString(), Finish.Error, name, model, "gateway ${e.status}: ${e.message}")
@@ -137,6 +150,9 @@ internal fun wireMessages(
         // Tool fields stay raw JSON strings so they replay byte-for-byte.
         m.toolCalls?.let { o.put("tool_calls", JSONArray(it)) }
         m.toolCallId?.let { o.put("tool_call_id", it) }
+        // An assistant turn's reasoning replays as `reasoning_content` so the
+        // engine renders real think blocks in the history, not empty ones.
+        m.reasoningContent?.takeIf { it.isNotEmpty() }?.let { o.put("reasoning_content", it) }
         arr.put(o)
     }
     if (!vision) return arr
@@ -206,6 +222,6 @@ internal fun steerForThinking(messages: List<MessageDto>): List<MessageDto> {
         })
         return listOf(merged) + messages.drop(1)
     }
-    return listOf(MessageDto("system", THINKING_STEERING, null, null, null)) + messages
+    return listOf(MessageDto("system", THINKING_STEERING, null, null, null, null)) + messages
 }
 

@@ -37,6 +37,11 @@ class ToolLoop(
         val cancelled: Boolean = false,
         /** The generation that produced [text]; null when the budget ran out. */
         val reply: Reply? = null,
+        /**
+         * The reasoning behind the final answer. Recorded with the turn and
+         * replayed on later requests so a thinking model keeps thinking.
+         */
+        val reasoning: String = "",
     )
 
     /**
@@ -93,19 +98,27 @@ class ToolLoop(
                     rounds = rounds,
                     cancelled = true,
                     reply = reply,
+                    reasoning = reply.reasoning,
                 )
             }
             val calls = reply.toolCalls
             if (calls.isEmpty()) {
-                return ToolOutcome(text = reply.text, steps = steps, rounds = rounds, reply = reply)
+                return ToolOutcome(
+                    text = reply.text,
+                    steps = steps,
+                    rounds = rounds,
+                    reply = reply,
+                    reasoning = reply.reasoning,
+                )
             }
 
             // The assistant's request has to be in the history before its
             // results, otherwise the next generation sees tool output with no
-            // call to answer for.
+            // call to answer for. Its reasoning rides along for the same
+            // replay reason the final answer's does.
             val toolCallsJson = calls.toJsonArray().toString()
-            working += message("assistant", reply.text, null, toolCallsJson, null)
-            steps += message("assistant", reply.text, null, toolCallsJson, null)
+            working += message("assistant", reply.text, null, toolCallsJson, null, reply.reasoning)
+            steps += message("assistant", reply.text, null, toolCallsJson, null, reply.reasoning)
 
             val results = retryOnce(calls, runner.execute(calls))
             results.forEach { result ->
@@ -144,12 +157,14 @@ class ToolLoop(
         name: String?,
         toolCalls: String?,
         toolCallId: String?,
+        reasoning: String? = null,
     ): MessageDto = MessageDto(
         role = role,
         content = content,
         name = name,
         toolCalls = toolCalls,
         toolCallId = toolCallId,
+        reasoningContent = reasoning?.takeIf { it.isNotEmpty() },
     )
 
     companion object {

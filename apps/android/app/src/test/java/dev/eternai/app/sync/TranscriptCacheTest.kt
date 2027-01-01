@@ -1,4 +1,4 @@
-package dev.eternai.app.sync
+﻿package dev.eternai.app.sync
 
 import dev.eternai.core.MessageDto
 import dev.eternai.core.TurnDto
@@ -22,9 +22,9 @@ class TranscriptCacheTest {
                 "desktop",
                 7,
                 listOf(
-                    MessageDto("user", "remember 22", null, null, null),
-                    MessageDto("assistant", "", null, """[{"id":"call"}]""", null),
-                    MessageDto("tool", "saved", "remember", null, "call"),
+                    MessageDto("user", "remember 22", null, null, null, null),
+                    MessageDto("assistant", "", null, """[{"id":"call"}]""", null, null),
+                    MessageDto("tool", "saved", "remember", null, "call", null),
                 ),
             ),
         )

@@ -1,4 +1,4 @@
-package dev.eternai.app.engine
+﻿package dev.eternai.app.engine
 
 import dev.eternai.core.MessageDto
 import org.json.JSONObject
@@ -62,8 +62,8 @@ class RemoteThinkingTest {
     @Test
     fun `steering merges into the leading system message`() {
         val messages = listOf(
-            MessageDto("system", "You are warm.", null, null, null),
-            MessageDto("user", "hi", null, null, null),
+            MessageDto("system", "You are warm.", null, null, null, null),
+            MessageDto("user", "hi", null, null, null, null),
         )
         val steered = steerForThinking(messages)
         assertEquals(2, steered.size)
@@ -75,7 +75,7 @@ class RemoteThinkingTest {
 
     @Test
     fun `steering inserts a system message when the history has none`() {
-        val messages = listOf(MessageDto("user", "hi", null, null, null))
+        val messages = listOf(MessageDto("user", "hi", null, null, null, null))
         val steered = steerForThinking(messages)
         assertEquals(2, steered.size)
         assertEquals("system", steered[0].role)

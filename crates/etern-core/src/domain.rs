@@ -116,6 +116,13 @@ pub struct Message {
     pub tool_calls: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// The model's reasoning for an assistant message, when it streamed one.
+    ///
+    /// Replaying it as `reasoning_content` on later requests is what keeps a
+    /// thinking model thinking: without it the stored history is full of empty
+    /// `<think></think>` turns and the model copies that habit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 impl Message {
@@ -126,6 +133,7 @@ impl Message {
             name: None,
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         }
     }
 
@@ -148,6 +156,7 @@ impl Message {
             name: None,
             tool_calls: None,
             tool_call_id: Some(call_id.into()),
+            reasoning_content: None,
         }
     }
 

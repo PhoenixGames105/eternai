@@ -1,4 +1,4 @@
-package dev.eternai.app.engine
+﻿package dev.eternai.app.engine
 
 import dev.eternai.core.MessageDto
 import org.junit.Assert.assertEquals
@@ -8,7 +8,7 @@ import org.junit.Test
 class EdgeContextBudgetTest {
 
     private fun message(role: String, content: String) =
-        MessageDto(role, content, null, null, null)
+        MessageDto(role, content, null, null, null, null)
 
     @Test
     fun trimsWholeOldTurnsBeforeReducingReplyCap() {

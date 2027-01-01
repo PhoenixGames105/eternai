@@ -1,4 +1,4 @@
-package dev.eternai.app.sync
+﻿package dev.eternai.app.sync
 
 import dev.eternai.core.MessageDto
 import dev.eternai.core.SyncTurnDto
@@ -152,5 +152,5 @@ class LocalContextTest {
         listOf(message("user", text)),
     )
 
-    private fun message(role: String, text: String) = MessageDto(role, text, null, null, null)
+    private fun message(role: String, text: String) = MessageDto(role, text, null, null, null, null)
 }

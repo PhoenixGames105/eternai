@@ -389,6 +389,9 @@ class ServerEdgeEngine(
         body.put("presence_penalty", preset.presencePenalty.toDouble())
 
         val text = StringBuilder()
+        // Kept for the record and replayed as `reasoning_content` on later
+        // turns, exactly as the gateway engine does it.
+        val reasoning = StringBuilder()
         val calls = ToolCallAccumulator()
         cancelledByUser = false
         return try {
@@ -423,7 +426,10 @@ class ServerEdgeEngine(
                                 onChunk(Chunk(it))
                             }
                             delta?.optStringOrNull("reasoning_content")?.takeIf { it.isNotEmpty() }
-                                ?.let { onChunk(Chunk(it, thinking = true)) }
+                                ?.let {
+                                    reasoning.append(it)
+                                    onChunk(Chunk(it, thinking = true))
+                                }
                             delta?.let { calls.absorb(it) }
                         }
                     }
@@ -432,7 +438,14 @@ class ServerEdgeEngine(
                 }
             }
             coroutineContext.ensureActive()
-            Reply(text.toString(), Finish.Stop, name, model, toolCalls = calls.result())
+            Reply(
+                text.toString(),
+                Finish.Stop,
+                name,
+                model,
+                toolCalls = calls.result(),
+                reasoning = reasoning.toString(),
+            )
         } catch (e: CancellationException) {
             // Closing the socket above is what makes this arrive promptly; the
             // server notices the dropped connection and stops decoding.
@@ -607,6 +620,7 @@ class ServerEdgeEngine(
             m.name?.let { o.put("name", it) }
             m.toolCalls?.let { o.put("tool_calls", JSONArray(it)) }
             m.toolCallId?.let { o.put("tool_call_id", it) }
+            m.reasoningContent?.takeIf { it.isNotEmpty() }?.let { o.put("reasoning_content", it) }
             arr.put(o)
         }
         return arr

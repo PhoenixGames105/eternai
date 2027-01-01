@@ -28,6 +28,7 @@ internal object PersonalityPrompt {
             null,
             null,
             null,
+            null,
         )
     }
 

@@ -48,7 +48,8 @@ internal fun serializeTranscriptTurns(turns: List<TurnDto>): String {
                     .put("content", message.content)
                     .putOptional("name", message.name)
                     .putOptional("tool_calls", message.toolCalls)
-                    .putOptional("tool_call_id", message.toolCallId),
+                    .putOptional("tool_call_id", message.toolCallId)
+                    .putOptional("reasoning_content", message.reasoningContent),
             )
         }
         serialized.put(

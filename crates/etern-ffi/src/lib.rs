@@ -84,6 +84,9 @@ pub struct MessageDto {
     /// Raw JSON array of tool calls, or `None`.
     pub tool_calls: Option<String>,
     pub tool_call_id: Option<String>,
+    /// An assistant message's reasoning, when the model streamed one. Replayed
+    /// as `reasoning_content` so a thinking model keeps thinking across turns.
+    pub reasoning_content: Option<String>,
 }
 
 /// A logical exchange. Turns are the unit the trimmer cuts on, so the phone
@@ -259,6 +262,7 @@ fn to_message(m: MessageDto) -> Message {
         name: m.name,
         tool_calls: m.tool_calls,
         tool_call_id: m.tool_call_id,
+        reasoning_content: m.reasoning_content,
     }
 }
 
@@ -269,6 +273,7 @@ fn from_message(m: &Message) -> MessageDto {
         name: m.name.clone(),
         tool_calls: m.tool_calls.clone(),
         tool_call_id: m.tool_call_id.clone(),
+        reasoning_content: m.reasoning_content.clone(),
     }
 }
 
@@ -351,11 +356,14 @@ pub fn new_chat_turn(
     seq: i64,
     ts: i64,
     tool_messages: Vec<MessageDto>,
+    reasoning: Option<String>,
 ) -> Result<TurnDto, EternError> {
     let id = Uuid::parse_str(&turn_id).map_err(|e| EternError::Invalid(format!("turn_id {e}")))?;
     let mut messages = vec![Message::new(Role::User, user_text)];
     messages.extend(tool_messages.into_iter().map(to_message));
-    messages.push(Message::new(Role::Assistant, assistant_text));
+    let mut assistant = Message::new(Role::Assistant, assistant_text);
+    assistant.reasoning_content = reasoning.filter(|r| !r.trim().is_empty());
+    messages.push(assistant);
     let turn = Turn {
         id,
         ts,
@@ -712,6 +720,12 @@ fn message_json(m: &MessageDto) -> serde_json::Value {
             serde_json::Value::String(id.clone()),
         );
     }
+    if let Some(r) = &m.reasoning_content {
+        obj.insert(
+            "reasoning_content".into(),
+            serde_json::Value::String(r.clone()),
+        );
+    }
     v
 }
 
@@ -1056,6 +1070,7 @@ mod tests {
             name: None,
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         }
     }
 
@@ -1070,6 +1085,7 @@ mod tests {
             seq,
             1_700_000_000_000 + seq,
             vec![],
+            None,
         )
         .unwrap()
     }
@@ -1389,6 +1405,7 @@ mod tests {
                 name: None,
                 tool_calls: Some(r#"[{"id":"c1","name":"read_file"}]"#.into()),
                 tool_call_id: None,
+                reasoning_content: Some("check the note first".into()),
             },
         );
         t.messages.insert(
@@ -1399,6 +1416,7 @@ mod tests {
                 name: None,
                 tool_calls: None,
                 tool_call_id: Some("c1".into()),
+                reasoning_content: None,
             },
         );
 
@@ -1409,6 +1427,11 @@ mod tests {
             Some(r#"[{"id":"c1","name":"read_file"}]"#)
         );
         assert_eq!(sync.messages[2].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(
+            sync.messages[1].reasoning_content.as_deref(),
+            Some("check the note first"),
+            "reasoning rides the wire untouched"
+        );
 
         let back = turn_from_sync_turn(sync, "phone".into(), "qwen-edge".into()).unwrap();
         assert_eq!(back.turn_id, t.turn_id);
@@ -1439,6 +1462,7 @@ mod tests {
                 name: None,
                 tool_calls: Some("[]".into()),
                 tool_call_id: None,
+                reasoning_content: None,
             },
         );
         assert_eq!(turn_final_text(t).unwrap().as_deref(), Some("final answer"));
@@ -1452,11 +1476,13 @@ mod tests {
             name: Some("n".into()),
             tool_calls: None,
             tool_call_id: Some("id".into()),
+            reasoning_content: Some("why not".into()),
         };
         let dto = from_message(&core);
         assert_eq!(dto.role, "system");
         assert_eq!(dto.name.as_deref(), Some("n"));
         assert_eq!(dto.tool_call_id.as_deref(), Some("id"));
+        assert_eq!(dto.reasoning_content.as_deref(), Some("why not"));
         assert_eq!(to_message(dto), core);
     }
 

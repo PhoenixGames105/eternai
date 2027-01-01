@@ -228,6 +228,7 @@ interface ChatMessage {
   name?: string;
   tool_calls?: unknown;
   tool_call_id?: string;
+  reasoning_content?: string;
 }
 
 interface StoredTurn {
@@ -238,6 +239,7 @@ interface StoredTurn {
     name?: string | null;
     tool_calls?: string | null;
     tool_call_id?: string | null;
+    reasoning_content?: string | null;
   }>;
 }
 
@@ -739,7 +741,8 @@ async function sendChat(text: string) {
   startSpeedWatch(id);
 
   // The model's reasoning stream, shown dimmed above the reply while it
-  // arrives. Not part of the transcript: history is never rewritten with it.
+  // arrives. It is stored with the turn and replayed on later requests so the
+  // model keeps thinking; it is never rendered as part of the reply.
   let thinkingEl: HTMLElement | null = null;
   let thinkingText = "";
   const noteThinking = (chunk: string) => {
@@ -803,7 +806,13 @@ async function sendChat(text: string) {
     finished = true;
     offs.forEach((f) => f());
     if (assistantText) {
-      const assistant: ChatMessage = { role: "assistant", content: assistantText };
+      // The reasoning rides in the local history so the very next request
+      // replays it, even before the store re-sync lands.
+      const assistant: ChatMessage = {
+        role: "assistant",
+        content: assistantText,
+        ...(thinkingText ? { reasoning_content: thinkingText } : {}),
+      };
       history.push(assistant);
       pendingMessages.push(assistant);
     }
@@ -872,6 +881,7 @@ function storedMessage(message: StoredTurn["messages"][number]): ChatMessage {
     ...(message.name ? { name: message.name } : {}),
     ...(toolCalls !== undefined ? { tool_calls: toolCalls } : {}),
     ...(message.tool_call_id ? { tool_call_id: message.tool_call_id } : {}),
+    ...(message.reasoning_content ? { reasoning_content: message.reasoning_content } : {}),
   };
 }
 

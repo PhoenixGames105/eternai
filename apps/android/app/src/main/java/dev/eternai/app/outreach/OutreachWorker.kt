@@ -168,6 +168,7 @@ class OutreachWorker(
                 seq = runCatching { app.outbox.nextSeq() }.getOrDefault(0L),
                 ts = System.currentTimeMillis(),
                 toolMessages = toolSteps,
+                reasoning = null,
             )
             app.appendTurn(dev.eternai.core.syncTurnFromTurn(turn))
         } catch (e: Exception) {
@@ -251,7 +252,14 @@ class OutreachWorker(
     private fun buildGreetingMessages(): List<MessageDto> {
         val messages = mutableListOf<MessageDto>()
         PersonalityPrompt.message(prefs.personalityFor(activeCompanionId()))?.let {
-            messages += MessageDto(role = it.role, content = it.content, name = null, toolCalls = null, toolCallId = null)
+            messages += MessageDto(
+                role = it.role,
+                content = it.content,
+                name = null,
+                toolCalls = null,
+                toolCallId = null,
+                reasoningContent = it.reasoningContent,
+            )
         }
 
         val memory = LocalMemoryStore(File(companionDataDir(), "memory/MEMORY.md")).read()
@@ -267,7 +275,14 @@ class OutreachWorker(
                 append(tail)
             }
         }
-        messages += MessageDto(role = "system", content = contextBlock, name = null, toolCalls = null, toolCallId = null)
+        messages += MessageDto(
+            role = "system",
+            content = contextBlock,
+            name = null,
+            toolCalls = null,
+            toolCallId = null,
+            reasoningContent = null,
+        )
         return messages
     }
 
