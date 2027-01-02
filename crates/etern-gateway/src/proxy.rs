@@ -174,6 +174,13 @@ mod tests {
                 )),
             )
             .expect("image settings"),
+            tool_servers: Arc::new(crate::tool_servers::ToolServerRegistry::open(
+                &std::env::temp_dir().join(format!(
+                    "etern-proxy-tool-servers-{}",
+                    uuid::Uuid::now_v7()
+                )),
+            )
+            .expect("tool servers")),
             tls_pin: None,
             lan_ip: None,
             tailscale_ip: None,

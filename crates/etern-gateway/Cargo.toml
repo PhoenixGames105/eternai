@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "etern-gateway"
 version.workspace = true
 edition.workspace = true
@@ -23,6 +23,7 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"]
 axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-ring"] }
 base64 = "0.22"
 time = "0.3"
+rmcp = { version = "3.17.1", features = ["reqwest", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

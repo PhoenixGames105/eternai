@@ -232,6 +232,44 @@
           </div>
           <div id="set-image-status" class="status"></div>
 
+          <h2 class="mt">External tools</h2>
+          <p class="hint">
+            Extra tool servers for the desktop model. A custom app only needs a
+            tiny HTTP server: <code>GET {url}</code> replies
+            <code>{"tools":[{"name","description","parameters"}]}</code>, and
+            <code>POST {url}</code> with <code>{"name","arguments"}</code>
+            replies <code>{"content":"..."}</code> (or
+            <code>{"error":"...","retryable":false}</code>). MCP servers
+            (stdio command or streamable HTTP) also work. Tools run only on
+            this machine, never on the phone.
+          </p>
+          <ul id="tool-server-list" class="journal-list companion-admin"></ul>
+          <div class="row">
+            <input id="ts-id" type="text" placeholder="id (a-z, 0-9, -)" spellcheck="false" />
+            <input id="ts-name" type="text" placeholder="Display name" />
+          </div>
+          <label class="field">
+            <span>Server type</span>
+            <select id="ts-kind">
+              <option value="http">HTTP server</option>
+              <option value="mcp_http">MCP over HTTP</option>
+              <option value="mcp_stdio">MCP command (stdio)</option>
+            </select>
+          </label>
+          <label class="field" id="ts-url-field">
+            <span>URL</span>
+            <input id="ts-url" type="text" placeholder="http://127.0.0.1:3000/tools" spellcheck="false" />
+          </label>
+          <label class="field" id="ts-command-field" style="display:none">
+            <span>Command</span>
+            <input id="ts-command" type="text" placeholder="npx -y my-mcp-server" spellcheck="false" />
+          </label>
+          <div class="row">
+            <button id="ts-add">Add server</button>
+            <button id="ts-refresh" class="ghost">Refresh tools</button>
+          </div>
+          <div id="ts-status" class="status"></div>
+
           <h2 class="mt">Memory</h2>
           <p class="hint">
             The companion's long-term memory file (MEMORY.md). The model appends

@@ -219,6 +219,189 @@ document.getElementById("set-image-save")!.addEventListener("click", async () =>
 });
 
 // ---------------------------------------------------------------------------
+// External tool servers (settings)
+// ---------------------------------------------------------------------------
+
+interface ToolServerRow {
+  id: string;
+  name: string;
+  kind: "http" | "mcp_http" | "mcp_stdio";
+  url?: string;
+  command?: string;
+  enabled: boolean;
+  online?: boolean;
+  error?: string;
+  tools?: Array<{ name: string; description?: string }>;
+}
+
+const toolServerList = document.getElementById(
+  "tool-server-list",
+) as HTMLUListElement;
+const tsStatus = document.getElementById("ts-status")!;
+const tsId = document.getElementById("ts-id") as HTMLInputElement;
+const tsName = document.getElementById("ts-name") as HTMLInputElement;
+const tsKind = document.getElementById("ts-kind") as HTMLSelectElement;
+const tsUrlField = document.getElementById("ts-url-field") as HTMLElement;
+const tsUrl = document.getElementById("ts-url") as HTMLInputElement;
+const tsCommandField = document.getElementById("ts-command-field") as HTMLElement;
+const tsCommand = document.getElementById("ts-command") as HTMLInputElement;
+
+let toolServers: ToolServerRow[] = [];
+
+function setTsStatus(kind: "ok" | "err" | "", text: string) {
+  tsStatus.className = kind ? `status ${kind}` : "status";
+  tsStatus.textContent = text;
+}
+
+tsKind.addEventListener("change", () => {
+  const stdio = tsKind.value === "mcp_stdio";
+  tsUrlField.style.display = stdio ? "none" : "";
+  tsCommandField.style.display = stdio ? "" : "none";
+});
+
+function renderToolServers() {
+  toolServerList.replaceChildren();
+  for (const s of toolServers) {
+    const row = document.createElement("li");
+
+    const toggle = document.createElement("input");
+    toggle.type = "checkbox";
+    toggle.checked = s.enabled;
+    toggle.title = "Enabled";
+    toggle.addEventListener("change", async () => {
+      s.enabled = toggle.checked;
+      await saveToolServers(`"${s.name}" ${s.enabled ? "enabled" : "disabled"}.`);
+    });
+    row.appendChild(toggle);
+
+    const label = document.createElement("span");
+    const state = s.enabled
+      ? s.online
+        ? `${(s.tools ?? []).length} tools`
+        : "offline"
+      : "disabled";
+    label.textContent = `${s.name} (${s.id}) · ${s.kind}${s.enabled ? ` · ${state}` : ""}`;
+    if (s.error) {
+      const note = document.createElement("span");
+      note.className = "hint";
+      note.textContent = s.error;
+      label.appendChild(document.createElement("br"));
+      label.appendChild(note);
+    }
+    row.appendChild(label);
+
+    const actions = document.createElement("span");
+    actions.className = "row";
+
+    const remove = document.createElement("button");
+    remove.textContent = "Remove";
+    remove.className = "ghost";
+    remove.addEventListener("click", async () => {
+      toolServers = toolServers.filter((other) => other.id !== s.id);
+      await saveToolServers(`"${s.name}" removed.`);
+    });
+    actions.appendChild(remove);
+
+    row.appendChild(actions);
+    toolServerList.appendChild(row);
+  }
+}
+
+async function saveToolServers(message: string) {
+  setTsStatus("", "Saving…");
+  try {
+    const res = (await invoke("tool_servers_set", {
+      conn,
+      servers: toolServers.map((s) => ({
+        id: s.id,
+        name: s.name,
+        kind: s.kind,
+        ...(s.kind === "mcp_stdio"
+          ? { command: s.command ?? "" }
+          : { url: s.url ?? "" }),
+        enabled: s.enabled,
+      })),
+    })) as { servers: ToolServerRow[] };
+    toolServers = Array.isArray(res?.servers) ? res.servers : [];
+    renderToolServers();
+    setTsStatus("ok", message);
+  } catch (err) {
+    setTsStatus("err", String(err));
+  }
+}
+
+async function refreshToolServers() {
+  setTsStatus("", "Loading tool servers…");
+  try {
+    const res = (await invoke("tool_servers_get", { conn })) as {
+      servers: ToolServerRow[];
+    };
+    toolServers = Array.isArray(res?.servers) ? res.servers : [];
+    renderToolServers();
+    setTsStatus(
+      "ok",
+      toolServers.length
+        ? "Tool servers loaded from the gateway."
+        : "No external tool servers yet.",
+    );
+  } catch (err) {
+    setTsStatus("err", String(err));
+  }
+}
+
+document.getElementById("ts-add")!.addEventListener("click", async () => {
+  const id = tsId.value.trim().toLowerCase();
+  const kind = tsKind.value as ToolServerRow["kind"];
+  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) {
+    setTsStatus("err", "The id must be 1–32 lowercase letters, digits, '-' or '_'.");
+    return;
+  }
+  if (toolServers.some((s) => s.id === id)) {
+    setTsStatus("err", "A server with that id already exists.");
+    return;
+  }
+  const entry: ToolServerRow & Record<string, unknown> = {
+    id,
+    name: tsName.value.trim() || id,
+    kind,
+    enabled: true,
+  };
+  if (kind === "mcp_stdio") {
+    entry.command = tsCommand.value.trim();
+    if (!entry.command) {
+      setTsStatus("err", "An MCP command server needs a command.");
+      return;
+    }
+  } else {
+    entry.url = tsUrl.value.trim();
+    if (!/^https?:\/\//.test(entry.url)) {
+      setTsStatus("err", "The URL must start with http:// or https://.");
+      return;
+    }
+  }
+  toolServers.push(entry);
+  await saveToolServers(`"${entry.name}" added and probed.`);
+  tsId.value = "";
+  tsName.value = "";
+  tsUrl.value = "";
+  tsCommand.value = "";
+});
+
+document.getElementById("ts-refresh")!.addEventListener("click", async () => {
+  setTsStatus("", "Probing tool servers…");
+  try {
+    const res = (await invoke("tool_servers_refresh", { conn })) as {
+      servers: ToolServerRow[];
+    };
+    toolServers = Array.isArray(res?.servers) ? res.servers : [];
+    renderToolServers();
+    setTsStatus("ok", "Tool servers refreshed.");
+  } catch (err) {
+    setTsStatus("err", String(err));
+  }
+});
+
+// ---------------------------------------------------------------------------
 // The gateway is canonical; local turns remain available if recording fails.
 // ---------------------------------------------------------------------------
 
@@ -268,6 +451,7 @@ tabs.forEach((tab) =>
       refreshDevices();
       void refreshPersonalityFromGateway();
       void refreshImageSettings();
+      void refreshToolServers();
       void refreshMemory();
       void refreshHostStatus();
     }

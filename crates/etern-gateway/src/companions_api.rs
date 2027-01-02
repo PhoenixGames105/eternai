@@ -365,6 +365,8 @@ mod tests {
             tools,
             image_settings: crate::image_settings::ImageSettingsStore::open(root)
                 .expect("image settings"),
+            tool_servers: Arc::new(crate::tool_servers::ToolServerRegistry::open(root)
+                .expect("tool servers")),
             tls_pin: None,
             lan_ip: None,
             tailscale_ip: None,

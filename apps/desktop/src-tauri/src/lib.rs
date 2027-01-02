@@ -189,6 +189,56 @@ async fn gateway_props(conn: Conn) -> Result<Value, String> {
         .map_err(|e| format!("bad props response: {e}"))
 }
 
+/// Shared error mapping for the tool-server proxy commands: surfaces the
+/// gateway's `error.message` when it is not 2xx.
+async fn gateway_json(response: reqwest::Response, what: &str) -> Result<Value, String> {
+    let status = response.status();
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("bad {what} response: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "{status}: {}",
+            body.pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("gateway rejected the request")
+        ));
+    }
+    Ok(body)
+}
+
+#[tauri::command]
+async fn tool_servers_get(conn: Conn) -> Result<Value, String> {
+    let response = conn
+        .request(reqwest::Method::GET, "/etern/tool-servers")
+        .send()
+        .await
+        .map_err(|e| format!("gateway unreachable: {e}"))?;
+    gateway_json(response, "tool servers").await
+}
+
+#[tauri::command]
+async fn tool_servers_set(conn: Conn, servers: Value) -> Result<Value, String> {
+    let response = conn
+        .request(reqwest::Method::PUT, "/etern/tool-servers")
+        .json(&json!({"servers": servers}))
+        .send()
+        .await
+        .map_err(|e| format!("gateway unreachable: {e}"))?;
+    gateway_json(response, "tool servers").await
+}
+
+#[tauri::command]
+async fn tool_servers_refresh(conn: Conn) -> Result<Value, String> {
+    let response = conn
+        .request(reqwest::Method::POST, "/etern/tool-servers/refresh")
+        .send()
+        .await
+        .map_err(|e| format!("gateway unreachable: {e}"))?;
+    gateway_json(response, "tool servers").await
+}
+
 #[tauri::command]
 async fn image_settings_get(conn: Conn) -> Result<Value, String> {
     let response = conn
@@ -1087,6 +1137,9 @@ pub fn run() {
             gateway_props,
             image_settings_get,
             image_settings_set,
+            tool_servers_get,
+            tool_servers_set,
+            tool_servers_refresh,
             personality_sync,
             journal_list,
             journal_read,

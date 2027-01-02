@@ -53,6 +53,7 @@ mod proxy;
 mod pairing_api;
 mod sync_api;
 mod tls;
+mod tool_servers;
 mod turns_api;
 mod websearch;
 mod window;
@@ -74,6 +75,7 @@ use crate::engine::Engine;
 use crate::health::Health;
 use crate::image_settings::{ImageGenerationSettings, ImageSettingsStore};
 use crate::props::{EngineStatus, PropsCache, TokenSource};
+use crate::tool_servers::{ToolServerConfig, ToolServerRegistry};
 use crate::websearch::SearxngSearcher;
 
 pub struct AppState {
@@ -95,6 +97,9 @@ pub struct AppState {
     pub tools: Arc<ToolRuntime>,
     /// Persistent settings shared by desktop and paired-phone image requests.
     pub image_settings: ImageSettingsStore,
+    /// Extra tool servers the owner registered through the desktop settings.
+    /// Their tools are advertised with the desktop set and executed by proxy.
+    pub tool_servers: Arc<ToolServerRegistry>,
     /// `base64(SHA-256(DER))` of the self-signed certificate, when TLS is on.
     /// Published on `/health` so a device can pin before it has paired.
     pub tls_pin: Option<String>,
@@ -154,6 +159,10 @@ pub async fn run(
     let tools = build_tool_runtime(&cfg)?;
     let image_settings = ImageSettingsStore::open(&cfg.tool_root)
         .map_err(|e| format!("cannot open image generation settings: {e}"))?;
+    let tool_servers = Arc::new(
+        ToolServerRegistry::open(&cfg.tool_root)
+            .map_err(|e| format!("cannot open tool servers: {e}"))?,
+    );
 
     // TLS material for the LAN listener, when enabled. A failure here is
     // logged but not fatal: the plain listener still serves loopback, and the
@@ -192,6 +201,7 @@ pub async fn run(
         journal: Arc::new(journal_instance),
         tools,
         image_settings,
+        tool_servers,
         tls_pin: tls_material.as_ref().map(|m| m.pin.clone()),
         lan_ip,
         tailscale_ip,
@@ -201,6 +211,10 @@ pub async fn run(
     // Discover the engine before binding, so the first client never reads an
     // empty fingerprint and concludes the desktop is offline. An OpenAI-only
     // engine gets the synthetic path instead of a 404-spammed native one.
+    {
+        let tool_servers = state.tool_servers.clone();
+        tokio::spawn(async move { tool_servers.refresh_all().await });
+    }
     if state.engine.native_discovery().await {
         if let Some(snap) = state.engine.snapshot().await {
             apply_snapshot(&state, snap);
@@ -337,6 +351,11 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/etern/search", get(handle_search))
         .route("/etern/tools", get(handle_tools))
         .route("/etern/tools/execute", post(handle_tools_execute))
+        .route(
+            "/etern/tool-servers",
+            get(handle_tool_servers).put(handle_set_tool_servers),
+        )
+        .route("/etern/tool-servers/refresh", post(handle_refresh_tool_servers))
         .route(
             "/etern/image-settings",
             get(handle_image_settings).put(handle_set_image_settings),
@@ -741,7 +760,82 @@ async fn handle_tools(
                 .into_response();
         }
     };
-    Json(state.tools.definitions_for_profile(profile)).into_response()
+    let mut definitions = state.tools.definitions_for_profile(profile);
+    if profile == DeviceProfile::Desktop {
+        // External tools live behind the desktop; a phone executes what it is
+        // told in its own sandbox and cannot reach the owner's servers.
+        if let (Value::Array(items), external) = (&mut definitions, state.tool_servers.definitions()) {
+            items.extend(external);
+        }
+    }
+    Json(definitions).into_response()
+}
+
+/// Lists the registered external tool servers with their live status.
+async fn handle_tool_servers(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = auth::check_any(&state.cfg, &state.store, &headers) {
+        return err.into();
+    }
+    Json(json!({"servers": state.tool_servers.status_list()})).into_response()
+}
+
+/// Replaces the full server set. The body is `{"servers":[...]}`; every
+/// entry is validated before anything touches the disk, and enabled servers
+/// are refreshed immediately so the settings UI sees a live result.
+async fn handle_set_tool_servers(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Err(err) = auth::check_any(&state.cfg, &state.store, &headers) {
+        return err.into();
+    }
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": "invalid JSON body; expected {\"servers\": [...]}"}})),
+            )
+                .into_response()
+        }
+    };
+    let servers: Vec<ToolServerConfig> = match serde_json::from_value(
+        body.get("servers").cloned().unwrap_or_else(|| json!([])),
+    ) {
+        Ok(servers) => servers,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": format!("invalid server entry: {e}")}})),
+            )
+                .into_response()
+        }
+    };
+    if let Err(message) = state.tool_servers.set_all(servers) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": message}})),
+        )
+            .into_response();
+    }
+    state.tool_servers.refresh_all().await;
+    Json(json!({"servers": state.tool_servers.status_list()})).into_response()
+}
+
+/// Re-runs discovery for the registered servers without replacing them.
+async fn handle_refresh_tool_servers(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = auth::check_any(&state.cfg, &state.store, &headers) {
+        return err.into();
+    }
+    state.tool_servers.refresh_all().await;
+    Json(json!({"servers": state.tool_servers.status_list()})).into_response()
 }
 
 async fn handle_image_settings(
@@ -805,7 +899,7 @@ pub struct ToolsQuery {
 }
 
 /// One tool call in an `/etern/tools/execute` batch.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub struct ToolCall {
     pub name: String,
     #[serde(default)]
@@ -898,6 +992,35 @@ async fn handle_tools_execute(
         None
     };
 
+    // External tool calls travel back out to their registered server; the
+    // built-ins go through the normal runtime. Both run concurrently and the
+    // results are stitched back into the original call order.
+    let registry = state.tool_servers.clone();
+    let mut internal_idx: Vec<usize> = Vec::new();
+    let mut internal_calls: Vec<ToolCall> = Vec::new();
+    let mut external_tasks = Vec::new();
+    for (i, call) in req.calls.iter().enumerate() {
+        if registry.has_tool(&call.name) {
+            let registry = registry.clone();
+            let call = call.clone();
+            external_tasks.push(tokio::spawn(async move {
+                let (retryable, outcome) = registry.call(&call.name, &call.arguments).await;
+                let mut obj = match outcome {
+                    Ok(content) => json!({ "ok": true, "content": content }),
+                    Err(message) => json!({ "ok": false, "retryable": retryable, "error": message }),
+                };
+                if let Some(id) = &call.id {
+                    obj["id"] = json!(id);
+                }
+                obj["name"] = json!(call.name);
+                (i, obj)
+            }));
+        } else {
+            internal_idx.push(i);
+            internal_calls.push(call.clone());
+        }
+    }
+
     // File I/O and the blocking SearXNG client must not run on an async worker.
     // The default companion shares the global runtime; a named one gets a
     // copy with its memory re-anchored (memory tools AND `memory/` file
@@ -919,10 +1042,11 @@ async fn handle_tools_execute(
         }
         _ => runtime,
     };
-    let results = tokio::task::spawn_blocking(move || {
-        req.calls
-            .iter()
-            .map(|call| {
+    let internal_results = tokio::task::spawn_blocking(move || {
+        internal_calls
+            .into_iter()
+            .zip(internal_idx)
+            .map(|(call, i)| {
                 let arguments = if call.name == etern_core::tool::GENERATE_IMAGE {
                     image_settings
                         .as_ref()
@@ -940,20 +1064,42 @@ async fn handle_tools_execute(
                     obj["id"] = json!(id);
                 }
                 obj["name"] = json!(call.name);
-                obj
+                (i, obj)
             })
             .collect::<Vec<_>>()
     })
     .await;
 
-    match results {
-        Ok(results) => Json(json!({ "results": results })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": {"message": format!("tool task failed: {e}")}})),
-        )
-            .into_response(),
+    let mut results: Vec<Value> = vec![Value::Null; req.calls.len()];
+    for handle in external_tasks {
+        match handle.await {
+            Ok((i, obj)) => results[i] = obj,
+            Err(e) => tracing::error!(error = %e, "external tool task panicked"),
+        }
     }
+    match internal_results {
+        Ok(pairs) => {
+            for (i, obj) in pairs {
+                results[i] = obj;
+            }
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": {"message": format!("tool task failed: {e}")}})),
+            )
+                .into_response();
+        }
+    }
+    // A slot only stays empty if its task panicked; answer it like any other
+    // failure so the model still gets one result per call.
+    for slot in &mut results {
+        if slot.is_null() {
+            *slot = json!({ "ok": false, "retryable": false, "error": "tool call failed" });
+        }
+    }
+
+    Json(json!({ "results": results })).into_response()
 }
 
 #[cfg(test)]
@@ -992,6 +1138,7 @@ pub(crate) mod tests_support {
             ),
             tools,
             image_settings: ImageSettingsStore::open(&tools_dir).expect("image settings"),
+            tool_servers: Arc::new(ToolServerRegistry::open(&tools_dir).expect("tool servers")),
             tls_pin: None,
             lan_ip: None,
             tailscale_ip: None,
@@ -1037,6 +1184,7 @@ mod tests {
             ),
             tools,
             image_settings: ImageSettingsStore::open(&dir).expect("image settings"),
+            tool_servers: Arc::new(ToolServerRegistry::open(&dir).expect("tool servers")),
             tls_pin: None,
             lan_ip: None,
             tailscale_ip: None,
@@ -1049,6 +1197,11 @@ mod tests {
             .route("/etern/search", get(handle_search))
             .route("/etern/tools", get(handle_tools))
             .route("/etern/tools/execute", post(handle_tools_execute))
+            .route(
+                "/etern/tool-servers",
+                get(handle_tool_servers).put(handle_set_tool_servers),
+            )
+            .route("/etern/tool-servers/refresh", post(handle_refresh_tool_servers))
             .route(
                 "/etern/image-settings",
                 get(handle_image_settings).put(handle_set_image_settings),
@@ -1458,6 +1611,163 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // -- external tool servers ----------------------------------------------
+
+    /// Serves a tiny HTTP tool server on an ephemeral port and returns its
+    /// base URL plus the join handle to keep it alive.
+    async fn spawn_mock_tool_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            "/tools",
+            get(|| async {
+                Json(json!({"tools": [
+                    {"name": "add_numbers", "description": "Adds two numbers.",
+                     "parameters": {"type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}}, "required": ["a", "b"]}},
+                    {"name": "echo", "description": "Echoes its input.",
+                     "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}},
+                    {"name": "fail_tool", "description": "Always fails.",
+                     "parameters": {"type": "object", "properties": {}}}
+                ]}))
+            })
+            .post(|Json(req): Json<Value>| async move {
+                match req["name"].as_str() {
+                    Some("add_numbers") => {
+                        let a = req["arguments"]["a"].as_i64().unwrap_or(0);
+                        let b = req["arguments"]["b"].as_i64().unwrap_or(0);
+                        Json(json!({"content": (a + b).to_string()}))
+                    }
+                    Some("echo") => Json(json!({"content": req["arguments"]["text"]})),
+                    _ => Json(json!({"ok": false, "error": "the mock server refused", "retryable": true})),
+                }
+            }),
+        );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}/tools"), handle)
+    }
+
+    async fn put_json(app: Router, path: &str, body: Value) -> (StatusCode, Value) {
+        let resp = app
+            .oneshot(
+                Request::put(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1_000_000).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn register_mock_server(state: &Arc<AppState>, url: &str) {
+        let (status, body) = put_json(
+            app(state.clone()),
+            "/etern/tool-servers",
+            json!({"servers": [{
+                "id": "mock",
+                "name": "Mock",
+                "kind": "http",
+                "url": url,
+                "enabled": true
+            }]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "registration failed: {body}");
+        assert_eq!(body["servers"][0]["online"], true, "mock server did not come online: {body}");
+        assert_eq!(body["servers"][0]["tools"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn external_tools_are_advertised_routed_and_executed() {
+        let (url, _server) = spawn_mock_tool_server().await;
+        let state = test_state(None);
+        register_mock_server(&state, &url).await;
+
+        // The namespaced tool joins the desktop definition set...
+        let resp = app(state.clone())
+            .oneshot(Request::get("/etern/tools").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1_000_000).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let names: Vec<_> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(names.contains(&"mock_add_numbers".to_string()));
+        assert!(names.contains(&"read_file".to_string()));
+
+        // ...and does not join the phone's set.
+        let resp = app(state.clone())
+            .oneshot(
+                Request::get("/etern/tools?profile=edge")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1_000_000).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(!body
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"].as_str().unwrap().starts_with("mock_")));
+
+        // A mixed batch keeps call order across internal and external lanes.
+        let (status, body) = post_json(
+            app(state.clone()),
+            "/etern/tools/execute",
+            json!({"calls": [
+                {"name": "mock_echo", "id": "c1", "arguments": {"text": "hello"}},
+                {"name": "mock_add_numbers", "id": "c2", "arguments": {"a": 2, "b": 40}},
+                {"name": "mock_fail_tool", "id": "c3", "arguments": {}}
+            ]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["name"], "mock_echo");
+        assert_eq!(results[0]["ok"], true);
+        assert_eq!(results[0]["content"], "hello");
+        assert_eq!(results[1]["id"], "c2");
+        assert_eq!(results[1]["content"], "42");
+        assert_eq!(results[2]["ok"], false);
+        assert_eq!(results[2]["retryable"], true);
+        assert!(results[2]["error"].as_str().unwrap().contains("refused"));
+    }
+
+    #[tokio::test]
+    async fn external_tool_registration_round_trips_through_the_api() {
+        let (url, _server) = spawn_mock_tool_server().await;
+        let state = test_state(None);
+        register_mock_server(&state, &url).await;
+
+        // The registry persisted to the tool root; a fresh copy sees it and
+        // re-discovers the tools on refresh.
+        let reloaded = ToolServerRegistry::open(&state.cfg.tool_root).unwrap();
+        assert_eq!(reloaded.status_list().len(), 1);
+        reloaded.refresh("mock").await;
+        assert!(reloaded.has_tool("mock_echo"));
+
+        // A malformed entry is rejected before anything is persisted.
+        let (status, body) = put_json(
+            app(state.clone()),
+            "/etern/tool-servers",
+            json!({"servers": [{"id": "Bad Id!", "name": "x", "kind": "http", "url": url}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"]["message"].is_string());
     }
 
     #[tokio::test]
