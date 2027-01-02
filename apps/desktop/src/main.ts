@@ -228,6 +228,7 @@ interface ToolServerRow {
   kind: "http" | "mcp_http" | "mcp_stdio";
   url?: string;
   command?: string;
+  headers?: Record<string, string>;
   enabled: boolean;
   online?: boolean;
   error?: string;
@@ -245,6 +246,7 @@ const tsUrlField = document.getElementById("ts-url-field") as HTMLElement;
 const tsUrl = document.getElementById("ts-url") as HTMLInputElement;
 const tsCommandField = document.getElementById("ts-command-field") as HTMLElement;
 const tsCommand = document.getElementById("ts-command") as HTMLInputElement;
+const tsHeader = document.getElementById("ts-header") as HTMLInputElement;
 
 let toolServers: ToolServerRow[] = [];
 
@@ -319,6 +321,7 @@ async function saveToolServers(message: string) {
         ...(s.kind === "mcp_stdio"
           ? { command: s.command ?? "" }
           : { url: s.url ?? "" }),
+            ...(s.headers && Object.keys(s.headers).length ? { headers: s.headers } : {}),
         enabled: s.enabled,
       })),
     })) as { servers: ToolServerRow[] };
@@ -366,6 +369,17 @@ document.getElementById("ts-add")!.addEventListener("click", async () => {
     kind,
     enabled: true,
   };
+  const headerLine = tsHeader.value.trim();
+  if (headerLine) {
+    const colon = headerLine.indexOf(":");
+    if (colon <= 0) {
+      setTsStatus("err", "The header must look like 'Name: value'.");
+      return;
+    }
+    entry.headers = {
+      [headerLine.slice(0, colon).trim()]: headerLine.slice(colon + 1).trim(),
+    };
+  }
   if (kind === "mcp_stdio") {
     entry.command = tsCommand.value.trim();
     if (!entry.command) {
@@ -385,6 +399,7 @@ document.getElementById("ts-add")!.addEventListener("click", async () => {
   tsName.value = "";
   tsUrl.value = "";
   tsCommand.value = "";
+  tsHeader.value = "";
 });
 
 document.getElementById("ts-refresh")!.addEventListener("click", async () => {

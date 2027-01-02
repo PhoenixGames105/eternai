@@ -67,6 +67,10 @@ pub struct ToolServerConfig {
     /// Shell command for `mcp_stdio` servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// Extra HTTP headers sent to the server on every request, e.g. an
+    /// `Authorization: Bearer ...` for a protected MCP endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
 }
@@ -165,6 +169,7 @@ impl ServerEntry {
             "kind": kind_name(self.config.kind),
             "url": self.config.url,
             "command": self.config.command,
+            "headers": self.config.headers,
             "enabled": self.config.enabled,
             "online": self.online,
             "error": self.error,
@@ -290,8 +295,13 @@ impl ToolServerRegistry {
             Ok(Vec::new())
         } else {
             match config.kind {
-                ServerKind::Http => fetch_http_tools(&self.http, config.url.as_deref().unwrap()).await,
-                kind => fetch_mcp_tools(kind, config.url.as_deref(), config.command.as_deref()).await,
+                ServerKind::Http => {
+                    fetch_http_tools(&self.http, config.url.as_deref().unwrap(), config.headers.as_ref()).await
+                }
+                kind => {
+                    fetch_mcp_tools(kind, config.url.as_deref(), config.command.as_deref(), config.headers.as_ref())
+                        .await
+                }
             }
         };
 
@@ -345,8 +355,14 @@ impl ToolServerRegistry {
             return (false, Err(format!("unknown tool '{wire}'")));
         };
         let outcome = match config.kind {
-            ServerKind::Http => call_http(&self.http, config.url.as_deref().unwrap(), &raw, arguments).await,
-            kind => call_mcp(kind, config.url.as_deref(), config.command.as_deref(), &raw, arguments).await,
+            ServerKind::Http => {
+                call_http(&self.http, config.url.as_deref().unwrap(), &raw, arguments, config.headers.as_ref())
+                    .await
+            }
+            kind => {
+                call_mcp(kind, config.url.as_deref(), config.command.as_deref(), config.headers.as_ref(), &raw, arguments)
+                    .await
+            }
         };
         match outcome {
             Ok(content) => (false, Ok(content)),
@@ -398,11 +414,32 @@ fn valid_schema(value: Option<&Value>) -> Value {
     }
 }
 
-async fn fetch_http_tools(http: &reqwest::Client, url: &str) -> Result<Vec<DiscoveredTool>, String> {
-    let response = tokio::time::timeout(DISCOVERY_TIMEOUT, http.get(url).send())
-        .await
-        .map_err(|_| "tool server timed out".to_string())?
-        .map_err(|e| format!("tool server unreachable: {e}"))?;
+/// Converts the registered per-server headers into reqwest ones.
+fn reqwest_headers(headers: Option<&std::collections::BTreeMap<String, String>>) -> reqwest::header::HeaderMap {
+    let mut out = reqwest::header::HeaderMap::new();
+    for (name, value) in headers.into_iter().flatten() {
+        if let (Ok(n), Ok(v)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            out.insert(n, v);
+        }
+    }
+    out
+}
+
+async fn fetch_http_tools(
+    http: &reqwest::Client,
+    url: &str,
+    headers: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<Vec<DiscoveredTool>, String> {
+    let response = tokio::time::timeout(
+        DISCOVERY_TIMEOUT,
+        http.get(url).headers(reqwest_headers(headers)).send(),
+    )
+    .await
+    .map_err(|_| "tool server timed out".to_string())?
+    .map_err(|e| format!("tool server unreachable: {e}"))?;
     let raw = response
         .text()
         .await
@@ -441,14 +478,21 @@ async fn mcp_connect(
     kind: ServerKind,
     url: Option<&str>,
     command: Option<&str>,
+    headers: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<rmcp::service::RunningService<rmcp::RoleClient, ()>, String> {
     use rmcp::ServiceExt;
     let service = if kind == ServerKind::McpHttp {
+        let mut config =
+            rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
+                url.unwrap_or_default(),
+            );
+        config.custom_headers = reqwest_headers(headers)
+            .into_iter()
+            .filter_map(|(n, v)| n.map(|n| (n, v)))
+            .collect();
         let transport =
             rmcp::transport::streamable_http_client::StreamableHttpClientTransport::from_config(
-                rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
-                    url.unwrap_or_default(),
-                ),
+                config,
             );
         ().serve(transport)
             .await
@@ -475,8 +519,9 @@ async fn fetch_mcp_tools(
     kind: ServerKind,
     url: Option<&str>,
     command: Option<&str>,
+    headers: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<Vec<DiscoveredTool>, String> {
-    let service = mcp_connect(kind, url, command).await?;
+    let service = mcp_connect(kind, url, command, headers).await?;
     let tools = service.list_all_tools().await.map_err(|e| format!("MCP list failed: {e}"))?;
     drop(service);
     tools
@@ -496,6 +541,7 @@ async fn call_mcp(
     kind: ServerKind,
     url: Option<&str>,
     command: Option<&str>,
+    headers: Option<&std::collections::BTreeMap<String, String>>,
     raw: &str,
     arguments: &Value,
 ) -> Result<String, (bool, String)> {
@@ -510,16 +556,19 @@ async fn call_mcp(
     let params = rmcp::model::CallToolRequestParams::new(raw.to_string())
         .with_arguments(arguments_map);
 
-    invoke_mcp(kind, url, command, params).await
+    invoke_mcp(kind, url, command, headers, params).await
 }
 
 async fn invoke_mcp(
     kind: ServerKind,
     url: Option<&str>,
     command: Option<&str>,
+    headers: Option<&std::collections::BTreeMap<String, String>>,
     params: rmcp::model::CallToolRequestParams,
 ) -> Result<String, (bool, String)> {
-    let service = mcp_connect(kind, url, command).await.map_err(|e| (false, e))?;
+    let service = mcp_connect(kind, url, command, headers)
+        .await
+        .map_err(|e| (false, e))?;
     let result = match tokio::time::timeout(CALL_TIMEOUT, service.call_tool(params)).await {
         Ok(Ok(result)) => result,
         Ok(Err(e)) => return Err((true, format!("MCP call failed: {e}"))),
@@ -555,9 +604,14 @@ async fn call_http(
     url: &str,
     raw: &str,
     arguments: &Value,
+    headers: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<String, (bool, String)> {
     let body = json!({"name": raw, "arguments": arguments});
-    let response = match tokio::time::timeout(CALL_TIMEOUT, http.post(url).json(&body).send()).await
+    let response = match tokio::time::timeout(
+        CALL_TIMEOUT,
+        http.post(url).json(&body).headers(reqwest_headers(headers)).send(),
+    )
+    .await
     {
         Ok(Ok(response)) => response,
         Ok(Err(e)) => return Err((true, format!("tool server unreachable: {e}"))),
@@ -607,6 +661,7 @@ mod tests {
             kind: ServerKind::Http,
             url: Some("http://x".into()),
             command: None,
+            headers: None,
             enabled: true,
         };
         assert!(config.validate().is_err());
@@ -652,6 +707,7 @@ mod tests {
                 kind: ServerKind::Http,
                 url: Some("http://127.0.0.1:9/tools".into()),
                 command: None,
+                headers: None,
                 enabled: true,
             }])
             .unwrap();
